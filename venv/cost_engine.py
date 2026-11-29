@@ -1,4 +1,6 @@
-﻿import re
+﻿
+import re
+import math
 
 
 # --------------------------------------------------
@@ -15,6 +17,81 @@ DEFAULT_SETTINGS = {
     "profit_margin_percent": 20.00,
 }
 
+
+# --------------------------------------------------
+# CONFIGURATION VALIDATION
+# --------------------------------------------------
+
+def validate_settings(settings=None):
+    """
+    Validate manufacturing cost configuration.
+
+    Rules:
+    - Settings must be a dictionary.
+    - Unknown configuration keys are rejected.
+    - Values must be numeric.
+    - Boolean values are rejected.
+    - Values must be finite.
+    - Negative values are rejected.
+
+    Returns:
+        Validated configuration dictionary.
+    """
+
+    config = DEFAULT_SETTINGS.copy()
+
+    if settings is None:
+        return config
+
+    if not isinstance(settings, dict):
+        raise ValueError("Settings must be a dictionary.")
+
+    # Reject unsupported configuration keys
+    unknown_keys = set(settings) - set(DEFAULT_SETTINGS)
+
+    if unknown_keys:
+        unknown = ", ".join(sorted(unknown_keys))
+
+        raise ValueError(
+            f"Unknown configuration setting(s): {unknown}"
+        )
+
+    # Apply custom configuration
+    config.update(settings)
+
+    # Validate every configuration value
+    for key, value in config.items():
+
+        # bool is technically an int in Python, so reject explicitly
+        if isinstance(value, bool):
+            raise ValueError(
+                f"Setting '{key}' must be a numeric value, not boolean."
+            )
+
+        # Reject non-numeric values
+        if not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Setting '{key}' must be numeric."
+            )
+
+        # Reject NaN and infinity
+        if not math.isfinite(value):
+            raise ValueError(
+                f"Setting '{key}' must be a finite number."
+            )
+
+        # Reject negative values
+        if value < 0:
+            raise ValueError(
+                f"Setting '{key}' cannot be negative."
+            )
+
+    return config
+
+
+# --------------------------------------------------
+# PRINT TIME PARSER
+# --------------------------------------------------
 
 def parse_print_time(time_string):
     """
@@ -36,7 +113,10 @@ def parse_print_time(time_string):
         "s": 1,
     }
 
-    matches = re.findall(r"(\d+)\s*([dhms])", time_string.lower())
+    matches = re.findall(
+        r"(\d+)\s*([dhms])",
+        time_string.lower()
+    )
 
     if not matches:
         raise ValueError(
@@ -51,6 +131,10 @@ def parse_print_time(time_string):
     return total_seconds
 
 
+# --------------------------------------------------
+# MANUFACTURING COST CALCULATION
+# --------------------------------------------------
+
 def estimate_cost(manufacturing_data, settings=None):
     """
     Calculate manufacturing cost from PrusaSlicer metadata.
@@ -58,11 +142,8 @@ def estimate_cost(manufacturing_data, settings=None):
     Returns an itemized cost breakdown.
     """
 
-    # 1. Load settings
-    config = DEFAULT_SETTINGS.copy()
-
-    if settings:
-        config.update(settings)
+    # 1. Validate and load settings
+    config = validate_settings(settings)
 
     # 2. Validate required manufacturing data
     required_fields = [
@@ -81,7 +162,9 @@ def estimate_cost(manufacturing_data, settings=None):
     )
 
     if filament_weight < 0:
-        raise ValueError("Filament weight cannot be negative.")
+        raise ValueError(
+            "Filament weight cannot be negative."
+        )
 
     # 3. Convert print time into hours
     print_seconds = parse_print_time(
@@ -114,7 +197,9 @@ def estimate_cost(manufacturing_data, settings=None):
     )
 
     # 7. Labor cost
-    labor_cost = float(config["labor_cost"])
+    labor_cost = float(
+        config["labor_cost"]
+    )
 
     # 8. Calculate base cost
     base_cost = (
@@ -131,7 +216,10 @@ def estimate_cost(manufacturing_data, settings=None):
         / 100
     )
 
-    cost_with_overhead = base_cost + overhead_cost
+    cost_with_overhead = (
+        base_cost
+        + overhead_cost
+    )
 
     # 10. Apply profit margin
     profit = (
@@ -140,26 +228,51 @@ def estimate_cost(manufacturing_data, settings=None):
         / 100
     )
 
-    selling_price = cost_with_overhead + profit
+    selling_price = (
+        cost_with_overhead
+        + profit
+    )
 
     # 11. Return structured result
     return {
         "currency": "INR",
         "manufacturing": {
-            "filament_weight_g": round(filament_weight, 3),
+            "filament_weight_g": round(
+                filament_weight, 3
+            ),
             "print_time_seconds": print_seconds,
-            "print_time_hours": round(print_hours, 4),
+            "print_time_hours": round(
+                print_hours, 4
+            ),
         },
         "cost_breakdown": {
-            "material_cost": round(material_cost, 2),
-            "machine_cost": round(machine_cost, 2),
-            "electricity_cost": round(electricity_cost, 2),
-            "labor_cost": round(labor_cost, 2),
-            "base_cost": round(base_cost, 2),
-            "overhead_cost": round(overhead_cost, 2),
-            "production_cost": round(cost_with_overhead, 2),
-            "profit": round(profit, 2),
-            "selling_price": round(selling_price, 2),
+            "material_cost": round(
+                material_cost, 2
+            ),
+            "machine_cost": round(
+                machine_cost, 2
+            ),
+            "electricity_cost": round(
+                electricity_cost, 2
+            ),
+            "labor_cost": round(
+                labor_cost, 2
+            ),
+            "base_cost": round(
+                base_cost, 2
+            ),
+            "overhead_cost": round(
+                overhead_cost, 2
+            ),
+            "production_cost": round(
+                cost_with_overhead, 2
+            ),
+            "profit": round(
+                profit, 2
+            ),
+            "selling_price": round(
+                selling_price, 2
+            ),
         },
         "settings_used": config,
     }
