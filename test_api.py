@@ -160,3 +160,28 @@ def test_print_endpoint_successful_stl():
     assert isinstance(cost, dict)
     assert cost
     assert cost["cost_breakdown"]["selling_price"] > 0
+        # Standardized manufacturing contract
+    manufacturing_result = data["manufacturing_result"]
+
+    assert manufacturing_result["process"] == "3d_printing"
+    assert manufacturing_result["engine"] == "PrusaSlicer"
+    assert manufacturing_result["status"] == "success"
+
+    # Contract input data
+    assert manufacturing_result["input"]["filename"] == TEST_STL.name
+    assert manufacturing_result["input"]["format"] == "STL"
+
+    # Contract manufacturing data
+    assert manufacturing_result["manufacturing_data"]["filament_weight_g"] > 0
+    assert manufacturing_result["manufacturing_data"]["print_time"]
+
+    # Contract cost estimate
+    contract_cost = manufacturing_result["cost_estimate"]
+
+    assert contract_cost["cost_breakdown"]["selling_price"] > 0
+
+    # Verify contract and legacy response contain the same cost
+    assert (
+        contract_cost["cost_breakdown"]["selling_price"]
+        == cost["cost_breakdown"]["selling_price"]
+    )

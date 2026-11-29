@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from slicer_engine import slice_stl
 from cost_engine import estimate_cost
+from manufacturing_contract import create_manufacturing_result
 
 
 app = FastAPI(
@@ -115,10 +116,10 @@ def analyze_topology(mesh):
 
     for face_index, face in enumerate(faces):
         face_edges = [
-            tuple(sorted((int(face[0]), int(face[1])))),
-            tuple(sorted((int(face[1]), int(face[2])))),
-            tuple(sorted((int(face[2]), int(face[0]))))
-        ]
+    tuple(sorted((int(face[0]), int(face[1])))),
+    tuple(sorted((int(face[1]), int(face[2])))),
+    tuple(sorted((int(face[2]), int(face[0])))),
+]
 
         for edge in face_edges:
             edge_to_faces.setdefault(edge, []).append(face_index)
@@ -368,8 +369,29 @@ async def analyze_print(file: UploadFile = File(...)):
                 slicer_result["manufacturing_data"]
             )
 
-            # 7. Return manufacturing results
+            # 7. Create standardized manufacturing result
+            manufacturing_result = create_manufacturing_result(
+                process="3d_printing",
+                engine=slicer_result["engine"],
+                status="success",
+                input_data={
+                    "filename": filename,
+                    "format": "STL",
+                    "file_size_bytes": len(file_bytes),
+                    "file_size_mb": round(
+                        len(file_bytes) / (1024 * 1024), 3
+                    )
+                },
+                manufacturing_data=slicer_result["manufacturing_data"],
+                cost_estimate=cost_estimate
+            )
+
+            # 8. Return manufacturing results
             return {
+                # Standardized result
+                "manufacturing_result": manufacturing_result,
+
+                # Legacy fields retained for compatibility
                 "status": "success",
                 "filename": filename,
                 "file_size_bytes": len(file_bytes),
