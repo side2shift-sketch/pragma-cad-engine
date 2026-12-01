@@ -1,7 +1,12 @@
 
+import sys
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 import numpy as np
 import trimesh
@@ -12,6 +17,13 @@ from starlette.concurrency import run_in_threadpool
 from slicer_engine import slice_stl
 from cost_engine import estimate_cost
 from manufacturing_contract import create_manufacturing_result
+from cnc_cost_engine import CNC_MATERIAL_RATES, validate_quantity
+from cnc_machining_time import MATERIAL_MACHINABILITY_PRESETS, validate_material
+from cnc_pipeline import analyze_step_geometry_and_features, run_cnc_pipeline
+from manufacturing_intelligence import (
+    analyze_cad_intelligence,
+    validate_application_intent,
+)
 
 
 app = FastAPI(
@@ -412,4 +424,292 @@ async def analyze_print(file: UploadFile = File(...)):
         raise HTTPException(
             status_code=500,
             detail=f"Print analysis failed: {str(exc)}"
+        )
+
+
+async def _read_and_validate_upload(
+    file: UploadFile,
+    allowed_suffixes: set[str],
+    unsupported_detail: str,
+):
+    """Validate uploaded CAD file extension, non-emptiness, and 25 MB limit."""
+
+    filename = file.filename or "unknown"
+    suffix = Path(filename).suffix.lower()
+
+    if suffix not in allowed_suffixes:
+        raise HTTPException(
+            status_code=400,
+            detail=unsupported_detail,
+        )
+
+    file_bytes = await file.read()
+
+    if not file_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is empty.",
+        )
+
+    max_size = 25 * 1024 * 1024
+    if len(file_bytes) > max_size:
+        raise HTTPException(
+            status_code=413,
+            detail="File size exceeds the 25 MB limit.",
+        )
+
+    return filename, suffix, file_bytes
+
+
+async def _read_and_validate_step_upload(file: UploadFile):
+    """Validate uploaded STEP/STP file extension, non-emptiness, and size."""
+
+    return await _read_and_validate_upload(
+        file,
+        allowed_suffixes={".step", ".stp"},
+        unsupported_detail="Only STEP (.step, .stp) files are supported.",
+    )
+
+
+@app.get("/analyze/cnc/materials")
+def list_cnc_materials():
+    """List supported CNC material presets with machinability and baseline cost data."""
+
+    materials = {
+        key: {
+            "label": rate_info["label"],
+            "machinability_factor": MATERIAL_MACHINABILITY_PRESETS[key][
+                "machinability_factor"
+            ],
+            "density_g_per_cm3": rate_info["density_g_per_cm3"],
+            "stock_price_per_kg_inr": rate_info["stock_price_per_kg_inr"],
+        }
+        for key, rate_info in CNC_MATERIAL_RATES.items()
+    }
+    return {"materials": materials}
+
+
+@app.post("/analyze/step")
+async def analyze_step(file: UploadFile = File(...)):
+    """Analyze STEP geometry and interpret cylindrical CNC machining features."""
+
+    filename, suffix, file_bytes = await _read_and_validate_step_upload(file)
+
+    try:
+        with TemporaryDirectory(prefix="pragma_step_") as temp_dir:
+            step_path = Path(temp_dir) / f"input{suffix}"
+            step_path.write_bytes(file_bytes)
+
+            analysis = await run_in_threadpool(
+                analyze_step_geometry_and_features,
+                step_path,
+            )
+
+            return {
+                "status": "success",
+                "filename": filename,
+                "file_size_bytes": len(file_bytes),
+                "file_size_mb": round(
+                    len(file_bytes) / (1024 * 1024), 3
+                ),
+                "format": "STEP",
+                "units_assumption": "millimeters",
+                "geometry": analysis["geometry"],
+                "feature_interpretation": analysis["feature_interpretation"],
+            }
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unable to read STEP file: {str(exc)}"
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"STEP analysis failed: {str(exc)}"
+        )
+
+
+@app.post("/analyze/cnc")
+async def analyze_cnc(
+    file: UploadFile = File(...),
+    material: str = "aluminum_6061",
+    quantity: int = 1,
+):
+    """
+    Run the full CNC analysis pipeline on an uploaded STEP file and return
+    a standardized manufacturing_result alongside detailed breakdowns.
+    """
+
+    try:
+        material_key, _ = validate_material(material)
+        validated_qty = validate_quantity(quantity)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
+        )
+
+    filename, suffix, file_bytes = await _read_and_validate_step_upload(file)
+
+    try:
+        with TemporaryDirectory(prefix="pragma_cnc_") as temp_dir:
+            step_path = Path(temp_dir) / f"input{suffix}"
+            step_path.write_bytes(file_bytes)
+
+            pipeline_result = await run_in_threadpool(
+                run_cnc_pipeline,
+                step_path,
+                material_key,
+                validated_qty,
+            )
+
+            geometry = pipeline_result["geometry"]
+            interpretation = pipeline_result["feature_interpretation"]
+            machining_time = pipeline_result["machining_time"]
+            cost_estimate = pipeline_result["cost_estimate"]
+            warnings = pipeline_result["warnings"]
+
+            operations = list(
+                interpretation["operation_summary"][
+                    "primary_operation_counts"
+                ].keys()
+            )
+
+            manufacturing_result = create_manufacturing_result(
+                process="cnc_machining",
+                engine="Pragma CNC Engine",
+                status="success",
+                input_data={
+                    "filename": filename,
+                    "format": "STEP",
+                    "file_size_bytes": len(file_bytes),
+                    "file_size_mb": round(
+                        len(file_bytes) / (1024 * 1024), 3
+                    ),
+                    "material": material_key,
+                    "quantity": validated_qty,
+                },
+                analysis={
+                    "geometry": geometry,
+                    "part_summary": interpretation["part_summary"],
+                    "interpreted_features": interpretation[
+                        "interpreted_features"
+                    ],
+                    "operation_summary": interpretation["operation_summary"],
+                },
+                manufacturing_data={
+                    "estimation_mode": machining_time["estimation_mode"],
+                    "material": machining_time["material"],
+                    "quantity": validated_qty,
+                    "operations": operations,
+                    "setup_summary": machining_time["setup_summary"],
+                    "stock_and_bulk_summary": machining_time[
+                        "stock_and_bulk_summary"
+                    ],
+                    "time_breakdown": machining_time["time_breakdown"],
+                    "feature_estimates": machining_time["feature_estimates"],
+                    "uncertainty_range": machining_time["uncertainty_range"],
+                },
+                cost_estimate=cost_estimate,
+                warnings=warnings,
+            )
+
+            return {
+                "manufacturing_result": manufacturing_result,
+                "status": "success",
+                "filename": filename,
+                "file_size_bytes": len(file_bytes),
+                "file_size_mb": round(
+                    len(file_bytes) / (1024 * 1024), 3
+                ),
+                "format": "STEP",
+                "engine": "Pragma CNC Engine",
+                "geometry": geometry,
+                "feature_interpretation": interpretation,
+                "machining_time": machining_time,
+                "cost_estimate": cost_estimate,
+            }
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unable to read STEP file: {str(exc)}"
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"CNC analysis failed: {str(exc)}"
+        )
+
+
+@app.post("/analyze/intelligence")
+async def analyze_intelligence(
+    file: UploadFile = File(...),
+    material: str = "aluminum_6061",
+    quantity: int = 1,
+    application_intent: str = "end_use",
+):
+    """
+    Analyze a CAD file (.step, .stp, .stl) using Phase 1 and/or Phase 2 engines
+    and return an explainable Manufacturing Intelligence comparison.
+    """
+
+    try:
+        material_key, _ = validate_material(material)
+        validated_qty = validate_quantity(quantity)
+        validated_intent = validate_application_intent(application_intent)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+
+    filename, suffix, file_bytes = await _read_and_validate_upload(
+        file,
+        allowed_suffixes={".step", ".stp", ".stl"},
+        unsupported_detail="Only STEP (.step, .stp) and STL (.stl) files are supported.",
+    )
+
+    try:
+        with TemporaryDirectory(prefix="pragma_intel_") as temp_dir:
+            cad_path = Path(temp_dir) / f"input{suffix}"
+            cad_path.write_bytes(file_bytes)
+
+            result = await run_in_threadpool(
+                analyze_cad_intelligence,
+                cad_path,
+                material_key,
+                validated_qty,
+                validated_intent,
+            )
+
+            result["input"]["filename"] = filename
+            result["input"]["file_size_bytes"] = len(file_bytes)
+            result["input"]["file_size_mb"] = round(
+                len(file_bytes) / (1024 * 1024), 3
+            )
+            return result
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unable to read CAD file: {str(exc)}",
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Manufacturing intelligence analysis failed: {str(exc)}",
         )
