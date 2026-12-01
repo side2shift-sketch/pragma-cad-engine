@@ -24,6 +24,7 @@ from manufacturing_intelligence import (
     analyze_cad_intelligence,
     validate_application_intent,
 )
+from shop_profiles import list_shop_profiles, validate_shop_profile_name
 
 
 app = FastAPI(
@@ -651,12 +652,20 @@ async def analyze_cnc(
         )
 
 
+@app.get("/analyze/intelligence/profiles")
+def get_intelligence_profiles():
+    """List calibrated shop and machine capability profiles."""
+
+    return {"profiles": list_shop_profiles()}
+
+
 @app.post("/analyze/intelligence")
 async def analyze_intelligence(
     file: UploadFile = File(...),
     material: str = "aluminum_6061",
     quantity: int = 1,
     application_intent: str = "end_use",
+    shop_profile: str | None = None,
 ):
     """
     Analyze a CAD file (.step, .stp, .stl) using Phase 1 and/or Phase 2 engines
@@ -667,6 +676,11 @@ async def analyze_intelligence(
         material_key, _ = validate_material(material)
         validated_qty = validate_quantity(quantity)
         validated_intent = validate_application_intent(application_intent)
+        validated_profile = (
+            validate_shop_profile_name(shop_profile)
+            if shop_profile is not None
+            else None
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
@@ -690,6 +704,8 @@ async def analyze_intelligence(
                 material_key,
                 validated_qty,
                 validated_intent,
+                None,
+                validated_profile,
             )
 
             result["input"]["filename"] = filename

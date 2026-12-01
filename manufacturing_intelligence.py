@@ -19,6 +19,7 @@ from slicer_engine import slice_stl  # noqa: E402
 from cnc_cost_engine import CNC_MATERIAL_RATES, validate_quantity  # noqa: E402
 from cnc_machining_time import validate_material  # noqa: E402
 from cnc_pipeline import load_step_shape, run_cnc_pipeline  # noqa: E402
+from shop_profiles import get_shop_profile  # noqa: E402
 
 
 METAL_MATERIALS = {
@@ -1411,6 +1412,7 @@ def analyze_cad_intelligence(
     quantity: int = 1,
     application_intent: str = "end_use",
     config: dict[str, Any] | None = None,
+    shop_profile: str | None = None,
 ) -> dict[str, Any]:
     """
     Run Phase 1 and/or Phase 2 engines on a CAD file (.step, .stp, .stl) and
@@ -1420,7 +1422,12 @@ def analyze_cad_intelligence(
     qty = validate_quantity(quantity)
     material_key, _ = validate_material(material)
     intent = validate_application_intent(application_intent)
-    cfg = validate_intelligence_config(config)
+
+    profile = get_shop_profile(shop_profile) if shop_profile is not None else None
+    merged_config: dict[str, Any] | None = config
+    if profile is not None:
+        merged_config = {**profile["intelligence_overrides"], **(config or {})}
+    cfg = validate_intelligence_config(merged_config)
 
     path = Path(file_path)
     if not path.exists():
@@ -1435,6 +1442,8 @@ def analyze_cad_intelligence(
             path,
             material=material_key,
             quantity=qty,
+            time_settings=profile["time_settings"] if profile else None,
+            cost_settings=profile["cost_settings"] if profile else None,
         )
         shape = load_step_shape(path)
         with TemporaryDirectory(prefix="pragma_intel_stl_") as temp_dir:
@@ -1466,4 +1475,9 @@ def analyze_cad_intelligence(
         "quantity": qty,
         "application_intent": intent,
     }
+    if profile is not None:
+        result["shop_profile"] = {
+            "key": profile["key"],
+            "label": profile["label"],
+        }
     return result
