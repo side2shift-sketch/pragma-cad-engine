@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pragma Manufacturing — Instant CAD Quotation</title>
+  <link rel="stylesheet" href="/ui/static/shared/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">P</div>
+        <div>
+          <div class="brand-title">PRAGMA MANUFACTURING</div>
+          <div class="brand-sub">Instant Manufacturing Quotation</div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="Main navigation">
+        <button class="tab-btn active" data-tab="quote">New Quote</button>
+        <button class="tab-btn" data-tab="history">My Quotes</button>
+        <button class="tab-btn" data-tab="projects">Projects</button>
+        <button class="tab-btn" data-tab="compare">Compare</button>
+        <button class="tab-btn" data-tab="config">Settings</button>
+      </nav>
+
+      <div class="status-strip" id="engineStatusStrip">
+        <span class="status-dot"></span>
+        <span>Connecting...</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== NEW QUOTE (PRIMARY ENTRY) ==================== -->
+    <section id="tab-quote" class="tab-panel active">
+      <div class="section-intro">
+        <h1>Get an Instant Manufacturing Quote</h1>
+        <p>Select your manufacturing process, upload a CAD file, and view your estimated price and production time.</p>
+      </div>
+
+      <!-- Process Selector -->
+      <div class="process-selector" role="radiogroup" aria-label="Manufacturing process">
+        <button type="button" class="process-card active" data-tab="printing" data-process="printing" aria-pressed="true">
+          <div class="process-card-main">
+            <div class="process-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+                <path d="M2 17l10 5 10-5"/>
+                <path d="M2 12l10 5 10-5"/>
+              </svg>
+            </div>
+            <div>
+              <div class="process-name">3D Printing</div>
+              <div class="process-desc">Fast FFF additive parts, functional prototypes, enclosures, and fixtures.</div>
+            </div>
+          </div>
+          <span class="format-badge mono">STL (.stl)</span>
+        </button>
+
+        <button type="button" class="process-card" data-tab="cnc" data-process="cnc" aria-pressed="false">
+          <div class="process-card-main">
+            <div class="process-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="18" height="18" rx="2"/>
+                <circle cx="12" cy="12" r="4"/>
+              </svg>
+            </div>
+            <div>
+              <div class="process-name">CNC Machining</div>
+              <div class="process-desc">Precision milled and drilled parts in metals and engineering plastics.</div>
+            </div>
+          </div>
+          <span class="format-badge mono">STEP / STP</span>
+        </button>
+      </div>
+
+      <!-- 3D PRINTING QUOTATION WORKSPACE -->
+      <div id="workspace-printing" class="quote-grid">
+        <aside class="panel">
+          <div class="panel-header">
+            <h2>Model &amp; Print Options</h2>
+            <span class="tag mono">.STL</span>
+          </div>
+
+          <div id="printDropZone" class="drop-zone" tabindex="0">
+            <input id="printFileInput" type="file" accept=".stl" hidden />
+            <div class="drop-icon" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <div class="drop-title">Drop your STL file here</div>
+            <div class="drop-hint">Supports binary or ASCII .stl files up to 25 MB</div>
+            <button id="printBrowseBtn" type="button" class="btn btn-ghost btn-sm">Browse Files</button>
+            <div id="printFileInfo" class="file-meta hidden"></div>
+          </div>
+
+          <form id="printForm" class="form-stack" novalidate>
+            <label class="field">
+              <span>Material</span>
+              <select id="printMaterial"></select>
+            </label>
+
+            <div class="form-row">
+              <label class="field">
+                <span>Quantity</span>
+                <input id="printQuantity" type="number" min="1" step="1" value="1" />
+              </label>
+              <label class="field">
+                <span>Printer Envelope</span>
+                <select id="printProfile"></select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Project (Optional)</span>
+              <select id="printProject" class="project-dropdown">
+                <option value="">None (Standalone Quote)</option>
+              </select>
+            </label>
+
+            <details class="advanced-toggle">
+              <summary>Processing Options</summary>
+              <div class="advanced-fields">
+                <label class="field">
+                  <span>Execution Mode</span>
+                  <select id="printMode">
+                    <option value="sync">Instant Quote (Synchronous)</option>
+                    <option value="async">Background Job (Tracked Stages)</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+
+            <div id="printFormFeedback" class="feedback hidden"></div>
+            <button id="printSubmitBtn" type="submit" class="btn btn-primary">
+              Get 3D Printing Quote
+            </button>
+          </form>
+        </aside>
+
+        <section class="results-column">
+          <div id="printJobCard" class="panel hidden"></div>
+          <div id="printEmptyState" class="empty-quote-panel">
+            <h3>Your 3D Printing Quote Appears Here</h3>
+            <p>
+              Upload an STL model and choose your material and quantity to calculate estimated pricing, print duration, filament required, and mesh readiness.
+            </p>
+            <span class="tag mono">Supported: .stl</span>
+          </div>
+          <div id="printResultView" class="hidden"></div>
+        </section>
+      </div>
+
+      <!-- CNC MACHINING QUOTATION WORKSPACE -->
+      <div id="workspace-cnc" class="quote-grid hidden">
+        <aside class="panel">
+          <div class="panel-header">
+            <h2>Model &amp; Machining Options</h2>
+            <span class="tag mono">.STEP / .STP</span>
+          </div>
+
+          <div id="cncDropZone" class="drop-zone" tabindex="0">
+            <input id="cncFileInput" type="file" accept=".step,.stp" hidden />
+            <div class="drop-icon" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <div class="drop-title">Drop your STEP or STP file here</div>
+            <div class="drop-hint">Supports parametric .step and .stp solids up to 25 MB</div>
+            <button id="cncBrowseBtn" type="button" class="btn btn-ghost btn-sm">Browse Files</button>
+            <div id="cncFileInfo" class="file-meta hidden"></div>
+          </div>
+
+          <form id="cncForm" class="form-stack" novalidate>
+            <label class="field">
+              <span>Material</span>
+              <select id="cncMaterial"></select>
+            </label>
+
+            <div class="form-row">
+              <label class="field">
+                <span>Quantity</span>
+                <input id="cncQuantity" type="number" min="1" step="1" value="1" />
+              </label>
+              <label class="field">
+                <span>Shop Profile</span>
+                <select id="cncProfile"></select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Project (Optional)</span>
+              <select id="cncProject" class="project-dropdown">
+                <option value="">None (Standalone Quote)</option>
+              </select>
+            </label>
+
+            <details class="advanced-toggle">
+              <summary>Processing Options</summary>
+              <div class="advanced-fields">
+                <label class="field">
+                  <span>Execution Mode</span>
+                  <select id="cncMode">
+                    <option value="sync">Instant Quote (Synchronous)</option>
+                    <option value="async">Background Job (Tracked Stages)</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+
+            <div id="cncFormFeedback" class="feedback hidden"></div>
+            <button id="cncSubmitBtn" type="submit" class="btn btn-primary">
+              Get CNC Machining Quote
+            </button>
+          </form>
+        </aside>
+
+        <section class="results-column">
+          <div id="cncJobCard" class="panel hidden"></div>
+          <div id="cncEmptyState" class="empty-quote-panel">
+            <h3>Your CNC Machining Quote Appears Here</h3>
+            <p>
+              Upload a STEP or STP solid to inspect geometry, detect machined features, estimate setup and cycle time, and view batch pricing.
+            </p>
+            <span class="tag mono">Supported: .step, .stp</span>
+          </div>
+          <div id="cncResultView" class="hidden"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ==================== MY QUOTES / HISTORY PAGE ==================== -->
+    <section id="tab-history" class="tab-panel">
+      <div class="section-intro">
+        <h1>My Quotes</h1>
+        <p>Browse previous 3D Printing, CNC Machining, and cross-process quotes.</p>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Quote History</h2>
+          <div class="toolbar">
+            <input id="historySearch" type="search" placeholder="Search filename..." />
+            <select id="historyWorkflow">
+              <option value="">All Processes</option>
+              <option value="3d_printing">3D Printing</option>
+              <option value="cnc_machining">CNC Machining</option>
+              <option value="intelligence">Compare</option>
+            </select>
+            <select id="historyStatus">
+              <option value="">All Statuses</option>
+              <option value="completed">Completed</option>
+              <option value="processing">Processing</option>
+              <option value="queued">Queued</option>
+              <option value="failed">Failed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+            <select id="historyType">
+              <option value="">All Formats</option>
+              <option value="STL">STL</option>
+              <option value="STEP">STEP</option>
+              <option value="STP">STP</option>
+            </select>
+            <button id="refreshHistoryBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Process</th>
+                <th>Format</th>
+                <th>Status</th>
+                <th>Recommendation</th>
+                <th>Created (UTC)</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="historyBody"></tbody>
+          </table>
+        </div>
+
+        <div class="pagination-bar">
+          <span id="historyCountLabel" class="muted small mono"></span>
+          <div class="toolbar">
+            <button id="prevPageBtn" class="btn btn-ghost btn-sm" type="button">Previous</button>
+            <button id="nextPageBtn" class="btn btn-ghost btn-sm" type="button">Next</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== PROJECTS PAGE ==================== -->
+    <section id="tab-projects" class="tab-panel">
+      <div class="section-intro">
+        <h1>Projects</h1>
+        <p>Group related CAD revisions and compare quotes side-by-side.</p>
+      </div>
+
+      <div class="grid-two">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Project Folders</h2>
+          </div>
+          <form id="createProjectForm" class="form-stack">
+            <input id="newProjectName" type="text" placeholder="Project name (e.g. Bracket Rev B)" maxlength="120" required />
+            <input id="newProjectDesc" type="text" placeholder="Optional description" maxlength="500" />
+            <button class="btn btn-primary" type="submit">Create Project</button>
+          </form>
+          <div id="projectsList" class="project-list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 id="projectDetailTitle">Select a Project</h2>
+            <div id="projectDetailActions" class="toolbar hidden">
+              <button id="renameProjectBtn" class="btn btn-ghost btn-sm" type="button">Rename</button>
+              <button id="deleteProjectBtn" class="btn btn-danger btn-sm" type="button">Delete</button>
+            </div>
+          </div>
+          <p id="projectDetailDesc" class="muted"></p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Process</th>
+                  <th>Material</th>
+                  <th>Qty</th>
+                  <th>3D Printing Unit</th>
+                  <th>CNC Unit</th>
+                </tr>
+              </thead>
+              <tbody id="projectCompareBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== COMPARE (INTELLIGENCE) PAGE ==================== -->
+    <section id="tab-compare" class="tab-panel">
+      <div class="section-intro">
+        <h1>Process Comparison</h1>
+        <p>Compare 3D Printing and CNC Machining suitability, lead time, and cost crossover for the same CAD part.</p>
+      </div>
+
+      <div class="quote-grid">
+        <aside class="panel">
+          <div class="panel-header">
+            <h2>Part &amp; Comparison Options</h2>
+            <span class="tag mono">.STEP / .STP / .STL</span>
+          </div>
+
+          <div id="cmpDropZone" class="drop-zone" tabindex="0">
+            <input id="cmpFileInput" type="file" accept=".step,.stp,.stl" hidden />
+            <div class="drop-title">Drop STEP, STP, or STL file</div>
+            <div class="drop-hint">STEP evaluates both CNC &amp; 3D Printing; STL evaluates 3D Printing only</div>
+            <button id="cmpBrowseBtn" type="button" class="btn btn-ghost btn-sm">Browse Files</button>
+            <div id="cmpFileInfo" class="file-meta hidden"></div>
+          </div>
+
+          <form id="cmpForm" class="form-stack" novalidate>
+            <label class="field">
+              <span>Material</span>
+              <select id="cmpMaterial"></select>
+            </label>
+            <div class="form-row">
+              <label class="field">
+                <span>Quantity</span>
+                <input id="cmpQuantity" type="number" min="1" step="1" value="1" />
+              </label>
+              <label class="field">
+                <span>Application Use</span>
+                <select id="cmpIntent">
+                  <option value="end_use">End-Use Part</option>
+                  <option value="prototype">Prototype / Fit Check</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row">
+              <label class="field">
+                <span>Shop Profile</span>
+                <select id="cmpProfile"></select>
+              </label>
+              <label class="field">
+                <span>Project (Optional)</span>
+                <select id="cmpProject" class="project-dropdown">
+                  <option value="">None (Standalone)</option>
+                </select>
+              </label>
+            </div>
+
+            <details class="advanced-toggle">
+              <summary>Processing Options</summary>
+              <div class="advanced-fields">
+                <label class="field">
+                  <span>Execution Mode</span>
+                  <select id="cmpMode">
+                    <option value="sync">Instant Comparison (Synchronous)</option>
+                    <option value="async">Background Job (Tracked Stages)</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+
+            <div id="cmpFormFeedback" class="feedback hidden"></div>
+            <button id="cmpSubmitBtn" type="submit" class="btn btn-primary">
+              Compare Processes
+            </button>
+          </form>
+        </aside>
+
+        <section class="results-column">
+          <div id="cmpJobCard" class="panel hidden"></div>
+          <div id="cmpEmptyState" class="empty-quote-panel">
+            <h3>Side-by-Side Recommendation</h3>
+            <p>
+              Upload a CAD file to evaluate manufacturability, cost crossover quantities, and recommended manufacturing process.
+            </p>
+          </div>
+          <div id="cmpResultView" class="hidden"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ==================== SETTINGS PAGE ==================== -->
+    <section id="tab-config" class="tab-panel">
+      <div class="section-intro">
+        <h1>Settings</h1>
+        <p>Configure default materials, machine profiles, and quotation quantities.</p>
+      </div>
+
+      <div class="panel" style="max-width: 720px;">
+        <div class="panel-header">
+          <h2>Default Quotation Preferences</h2>
+          <button id="resetConfigBtn" class="btn btn-ghost btn-sm" type="button">Reset Defaults</button>
+        </div>
+        <form id="configForm" class="form-stack" novalidate>
+          <div class="form-row">
+            <label class="field">
+              <span>Default 3D Printing Material</span>
+              <select id="cfgPrintMaterial"></select>
+            </label>
+            <label class="field">
+              <span>Default Printer Envelope</span>
+              <select id="cfgPrinterProfile"></select>
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="field">
+              <span>Default CNC Material</span>
+              <select id="cfgCncMaterial"></select>
+            </label>
+            <label class="field">
+              <span>Default CNC Shop Profile</span>
+              <select id="cfgShopProfile"></select>
+            </label>
+          </div>
+          <label class="field" style="max-width: 240px;">
+            <span>Default Quantity</span>
+            <input id="cfgQuantity" type="number" min="1" step="1" value="1" />
+          </label>
+          <div id="configFeedback" class="feedback hidden"></div>
+          <div>
+            <button class="btn btn-primary" type="submit" style="max-width: 240px;">Save Preferences</button>
+          </div>
+        </form>
+
+        <details class="accordion" style="margin-top: 20px;">
+          <summary class="accordion-trigger">
+            <span>Effective Platform Configuration (JSON)</span>
+            <span class="accordion-meta"><span class="chevron" aria-hidden="true"></span></span>
+          </summary>
+          <div class="accordion-body">
+            <pre id="configJsonView" class="code-box mono"></pre>
+          </div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/ui/static/dashboard/dashboard.js"></script>
+</body>
+</html>

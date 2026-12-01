@@ -19,6 +19,9 @@ __pycache__/
 *.tmp
 *.temp
 
+# Local platform database files
+storage/*.db*
+
 # IDE / editor
 .vscode/
 .idea/
