@@ -7,6 +7,7 @@ import {
   fmtSec,
   hideFeedback,
   parsePositiveIntQuantity,
+  renderInFlightCard,
   renderJobCard,
   renderLedgerRows,
   renderMetricBoxes,
@@ -49,6 +50,7 @@ export function renderPrintingResult(res) {
   const time = res.estimated_print_time || {};
   const cost = res.cost_estimate || {};
   const cb = cost.unit_cost_breakdown || {};
+  const pm = q.cost_model || cost.pricing_model || {};
   const cur = q.currency || cost.currency || "INR";
 
   const qty = q.quantity ?? cost.quantity;
@@ -160,6 +162,7 @@ export function renderPrintingResult(res) {
             [`Total Estimated Price (${qty ?? "—"} pcs)`, fmtCurrency(totalPrice, cur), "total"],
           ])}
         </div>
+        ${pm.markup_basis === "cost_plus_markup" ? `<p class="muted small" style="margin-top:10px;">Pricing basis: ${pm.configured_profit_markup_percent ?? "—"}% cost-plus markup on production cost (effective gross margin: ${pm.effective_gross_margin_percent ?? "—"}%).</p>` : ""}
       </div>
     </details>
 
@@ -276,21 +279,35 @@ export function initPrintingPage(caps, prefs) {
     formData.append("file", selectedFile);
 
     const btn = document.getElementById("printSubmitBtn");
+    const jobCard = document.getElementById("printJobCard");
     btn.disabled = true;
     btn.textContent = "Calculating Quote...";
+    renderInFlightCard(
+      jobCard,
+      `Preparing 3D Printing Quote — ${selectedFile.name}`,
+      "Inspecting STL mesh, slicing geometry via PrusaSlicer, and calculating cost..."
+    );
 
     try {
       const job = await apiJson(`/api/v1/printing/analyses?${params.toString()}`, {
         method: "POST",
         body: formData,
+        timeoutMs: 120000,
       });
       if (pollTimer) clearInterval(pollTimer);
       showPrintingJob(job);
       if (job.status === "queued" || job.status === "processing") {
-        pollTimer = startJobPolling(job.job_id, showPrintingJob, showPrintingJob);
+        pollTimer = startJobPolling(job.job_id, showPrintingJob, showPrintingJob, (pollErr) => {
+          jobCard.classList.add("hidden");
+          showFeedback(feedback, `Unable to check job status: ${pollErr.message}`);
+        });
       }
     } catch (err) {
-      if (err.payload && err.payload.job) showPrintingJob(err.payload.job);
+      if (err.payload && err.payload.job) {
+        showPrintingJob(err.payload.job);
+      } else {
+        jobCard.classList.add("hidden");
+      }
       showFeedback(feedback, err.message);
     } finally {
       btn.disabled = false;

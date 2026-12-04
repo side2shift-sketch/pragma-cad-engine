@@ -42,14 +42,34 @@ export function escapeHtml(str) {
 }
 
 export async function apiJson(url, options = {}) {
-  const res = await fetch(url, options);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(data.detail || `Request failed (HTTP ${res.status})`);
-    err.payload = data;
+  const { timeoutMs = 120000, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timeoutId =
+    timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    const res = await fetch(url, {
+      ...fetchOptions,
+      signal: fetchOptions.signal || controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.detail || `Request failed (HTTP ${res.status})`);
+      err.payload = data;
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error(
+        "Request timed out while analyzing the CAD model. Please try Background Job mode or check the server status."
+      );
+    }
     throw err;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
-  return data;
 }
 
 export function showFeedback(el, message, isError = true) {
@@ -185,17 +205,36 @@ export function renderJobCard(cardEl, job, stagesOrder, onCancel) {
   }
 }
 
-export function startJobPolling(jobId, onTick, onDone) {
+export function renderInFlightCard(cardEl, title, subtitle = "Analyzing CAD geometry and calculating quote...") {
+  cardEl.classList.remove("hidden");
+  cardEl.innerHTML = `
+    <div class="panel-header">
+      <div>
+        <h2>${escapeHtml(title)}</h2>
+        <div class="muted small">${escapeHtml(subtitle)}</div>
+      </div>
+      <span class="pill pill-warn">Processing</span>
+    </div>
+  `;
+}
+
+export function startJobPolling(jobId, onTick, onDone, onError = null) {
+  let failures = 0;
   const timer = setInterval(async () => {
     try {
-      const job = await apiJson(`/api/v1/jobs/${jobId}`);
+      const job = await apiJson(`/api/v1/jobs/${jobId}`, { timeoutMs: 15000 });
+      failures = 0;
       onTick(job);
       if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
         clearInterval(timer);
         onDone(job);
       }
-    } catch (_) {
-      clearInterval(timer);
+    } catch (err) {
+      failures += 1;
+      if (failures >= 3) {
+        clearInterval(timer);
+        if (onError) onError(err);
+      }
     }
   }, 400);
   return timer;

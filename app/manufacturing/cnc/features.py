@@ -1,6 +1,12 @@
 import math
 
 import cadquery as cq
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+from OCP.TopExp import TopExp
+from OCP.TopTools import (
+    TopTools_IndexedDataMapOfShapeListOfShape,
+    TopTools_IndexedMapOfShape,
+)
 
 
 TOLERANCE = 0.01
@@ -39,6 +45,154 @@ def project_point(point, origin, direction):
     dz = get_coordinate(direction, "z")
 
     return px * dx + py * dy + pz * dz
+
+
+def _describe_edge(edge):
+    """Extract geometric summary dictionary for a topological edge."""
+
+    edge_type = edge.geomType()
+    edge_detail = {
+        "type": edge_type,
+        "length": edge.Length(),
+    }
+
+    if edge_type == "CIRCLE":
+        center = edge.Center()
+        radius = edge.radius()
+        edge_detail.update(
+            {
+                "radius": radius,
+                "diameter": radius * 2.0,
+                "center": {
+                    "x": get_coordinate(center, "x"),
+                    "y": get_coordinate(center, "y"),
+                    "z": get_coordinate(center, "z"),
+                },
+            }
+        )
+
+    return edge_detail
+
+
+class ShapeFeatureIndex:
+    """
+    Precomputed B-Rep topology index for O(1) face adjacency and vertex projection
+    lookups across multi-face CAD assemblies.
+    """
+
+    def __init__(self, shape):
+        self.shape = shape
+        self.faces = shape.Faces()
+        self.cylindrical_faces = []
+        self.surface_counts = {"PLANE": 0, "CYLINDER": 0, "OTHER": 0}
+
+        # Map OpenCascade TopoDS faces and edge -> incident faces in C++ once.
+        self._face_map = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(shape.wrapped, TopAbs_FACE, self._face_map)
+
+        self._edge_face_map = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndAncestors_s(
+            shape.wrapped, TopAbs_EDGE, TopAbs_FACE, self._edge_face_map
+        )
+
+        self._face_records = {}
+        self._edge_details_cache = {}
+        self.cone_circle_counts = {}
+
+        for face in self.faces:
+            fid = self._face_map.FindIndex(face.wrapped)
+            geom_type = face.geomType()
+            if geom_type == "PLANE":
+                self.surface_counts["PLANE"] += 1
+            elif geom_type == "CYLINDER":
+                self.surface_counts["CYLINDER"] += 1
+                self.cylindrical_faces.append(face)
+            else:
+                self.surface_counts["OTHER"] += 1
+
+            face_edges = face.Edges()
+            self._face_records[fid] = {
+                "surface_type": geom_type,
+                "area": face.Area(),
+                "edge_count": len(face_edges),
+            }
+            if geom_type == "CONE":
+                self.cone_circle_counts[fid] = sum(
+                    1 for edge in face_edges if edge.geomType() == "CIRCLE"
+                )
+
+        # Deduplicate vertex coordinates once instead of re-traversing shape.Vertices()
+        # per cylinder (turns O(C * V) OpenCascade bindings overhead into a single pass).
+        seen_coords = set()
+        vertex_coords = []
+        for vertex in shape.Vertices():
+            pt = vertex.Center()
+            coord = (float(pt.x), float(pt.y), float(pt.z))
+            if coord not in seen_coords:
+                seen_coords.add(coord)
+                vertex_coords.append(coord)
+        self.vertex_coords = vertex_coords
+
+    def get_face_id(self, face):
+        """Return 1-based OpenCascade face map index for a CadQuery Face."""
+
+        return self._face_map.FindIndex(face.wrapped)
+
+    def get_edge_detail(self, edge):
+        """Return cached geometric description dictionary for an edge."""
+
+        eidx = self._edge_face_map.FindIndex(edge.wrapped)
+        if eidx > 0 and eidx in self._edge_details_cache:
+            return self._edge_details_cache[eidx]
+        detail = _describe_edge(edge)
+        if eidx > 0:
+            self._edge_details_cache[eidx] = detail
+        return detail
+
+    def get_adjacent_faces_data(self, cylindrical_face):
+        """
+        Collect unique neighboring face records and shared edges for `cylindrical_face`
+        using the precomputed edge-to-face incidence map.
+        """
+
+        cyl_fid = self.get_face_id(cylindrical_face)
+        grouped = {}
+
+        for edge in cylindrical_face.Edges():
+            eidx = self._edge_face_map.FindIndex(edge.wrapped)
+            if eidx <= 0:
+                continue
+
+            edge_detail = None
+            incident_list = self._edge_face_map.FindFromIndex(eidx)
+            for adj_topo in incident_list:
+                adj_fid = self._face_map.FindIndex(adj_topo)
+                if adj_fid <= 0 or adj_fid == cyl_fid:
+                    continue
+                if edge_detail is None:
+                    edge_detail = self.get_edge_detail(edge)
+
+                entry = grouped.get(adj_fid)
+                if entry is None:
+                    rec = self._face_records[adj_fid]
+                    face_detail = {
+                        "surface_type": rec["surface_type"],
+                        "area": rec["area"],
+                        "edge_count": rec["edge_count"],
+                        "shared_edges": [edge_detail],
+                        "classification": (
+                            "planar_neighbor"
+                            if rec["surface_type"] == "PLANE"
+                            else "non_planar_neighbor"
+                        ),
+                    }
+                    if rec["surface_type"] == "CONE":
+                        face_detail["circle_count"] = self.cone_circle_counts.get(adj_fid, 0)
+                    grouped[adj_fid] = face_detail
+                else:
+                    entry["shared_edges"].append(edge_detail)
+
+        return list(grouped.values())
 
 
 def get_cylinder_surface(face):
@@ -117,59 +271,34 @@ def get_shared_edges(face_a, face_b):
     return shared
 
 
-def analyze_local_adjacency(shape, cylindrical_face):
+def analyze_local_adjacency(shape, cylindrical_face, shape_index=None):
     """Collect faces and edge evidence locally adjacent to a cylinder."""
 
-    adjacent_faces = []
+    if shape_index is not None:
+        adjacent_faces = shape_index.get_adjacent_faces_data(cylindrical_face)
+    else:
+        adjacent_faces = []
+        for face in shape.Faces():
+            if cylindrical_face.wrapped.IsSame(face.wrapped):
+                continue
 
-    for face in shape.Faces():
-        if cylindrical_face.wrapped.IsSame(face.wrapped):
-            continue
+            shared_edges = get_shared_edges(cylindrical_face, face)
+            if not shared_edges:
+                continue
 
-        shared_edges = get_shared_edges(cylindrical_face, face)
-
-        if not shared_edges:
-            continue
-
-        edge_details = []
-
-        for edge in shared_edges:
-            edge_detail = {
-                "type": edge.geomType(),
-                "length": edge.Length(),
+            edge_details = [_describe_edge(edge) for edge in shared_edges]
+            face_detail = {
+                "surface_type": face.geomType(),
+                "area": face.Area(),
+                "edge_count": len(face.Edges()),
+                "shared_edges": edge_details,
+                "classification": (
+                    "planar_neighbor"
+                    if face.geomType() == "PLANE"
+                    else "non_planar_neighbor"
+                ),
             }
-
-            if edge.geomType() == "CIRCLE":
-                center = edge.Center()
-
-                edge_detail.update(
-                    {
-                        "radius": edge.radius(),
-                        "diameter": edge.radius() * 2.0,
-                        "center": {
-                            "x": get_coordinate(center, "x"),
-                            "y": get_coordinate(center, "y"),
-                            "z": get_coordinate(center, "z"),
-                        },
-                    }
-                )
-
-            edge_details.append(edge_detail)
-
-        face_detail = {
-            "surface_type": face.geomType(),
-            "area": face.Area(),
-            "edge_count": len(face.Edges()),
-            "shared_edges": edge_details,
-        }
-
-        face_detail["classification"] = (
-            "planar_neighbor"
-            if face.geomType() == "PLANE"
-            else "non_planar_neighbor"
-        )
-
-        adjacent_faces.append(face_detail)
+            adjacent_faces.append(face_detail)
 
     planar_faces = [
         face for face in adjacent_faces
@@ -263,17 +392,31 @@ def classify_from_local_evidence(
     return "unclassified_cylindrical_feature"
 
 
-def analyze_axial_evidence(shape, cylindrical_face, origin, direction):
+def analyze_axial_evidence(shape, cylindrical_face, origin, direction, shape_index=None):
     """
     Return axial extent diagnostics.
 
     Informational only; not used as the primary through/blind classification rule.
     """
 
-    solid_projections = [
-        project_point(vertex.Center(), origin, direction)
-        for vertex in shape.Vertices()
-    ]
+    ox = get_coordinate(origin, "x")
+    oy = get_coordinate(origin, "y")
+    oz = get_coordinate(origin, "z")
+    dx = get_coordinate(direction, "x")
+    dy = get_coordinate(direction, "y")
+    dz = get_coordinate(direction, "z")
+
+    if shape_index is not None:
+        coords = shape_index.vertex_coords
+        solid_projections = [
+            (px - ox) * dx + (py - oy) * dy + (pz - oz) * dz
+            for px, py, pz in coords
+        ]
+    else:
+        solid_projections = [
+            project_point(vertex.Center(), origin, direction)
+            for vertex in shape.Vertices()
+        ]
 
     cylinder_projections = [
         project_point(vertex.Center(), origin, direction)
@@ -312,7 +455,7 @@ def analyze_axial_evidence(shape, cylindrical_face, origin, direction):
     }
 
 
-def analyze_cylindrical_candidate(shape, face):
+def analyze_cylindrical_candidate(shape, face, shape_index=None):
     """Analyze one cylindrical face and return feature evidence."""
 
     surface = get_cylinder_surface(face)
@@ -322,8 +465,12 @@ def analyze_cylindrical_candidate(shape, face):
     orientation = str(face.wrapped.Orientation())
 
     boundaries = get_circular_boundaries(face, origin, direction)
-    axial_evidence = analyze_axial_evidence(shape, face, origin, direction)
-    adjacency = analyze_local_adjacency(shape, face)
+    axial_evidence = analyze_axial_evidence(
+        shape, face, origin, direction, shape_index=shape_index
+    )
+    adjacency = analyze_local_adjacency(
+        shape, face, shape_index=shape_index
+    )
 
     classification = classify_from_local_evidence(
         orientation,

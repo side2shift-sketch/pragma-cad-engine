@@ -223,6 +223,7 @@ def run_printing_workflow(
             "unit_selling_price": unit_cb["selling_price"],
             "batch_production_cost": round(unit_cb["production_cost"] * qty, 2),
             "batch_selling_price": round(unit_cb["selling_price"] * qty, 2),
+            "pricing_model": unit_cost.get("pricing_model"),
             "settings_used": unit_cost["settings_used"],
         },
         "manufacturing_data": mfg_data,

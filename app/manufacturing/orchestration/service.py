@@ -208,9 +208,17 @@ class UnifiedAnalysisOrchestrator:
         quantity: int | None = None,
         shop_profile: str | None = None,
         project_id: str | None = None,
+        stock_type: str | None = None,
+        stock_dimensions: dict[str, Any] | None = None,
+        stock_price_per_kg: float | None = None,
+        machine_id: str | None = None,
+        assembly_plan: dict[str, Any] | None = None,
+        parameter_overrides: dict[str, Any] | None = None,
         mode: str = "sync",
     ) -> dict[str, Any]:
         """Submit a dedicated CNC Machining STEP/STP analysis job."""
+
+        from app.manufacturing.cnc.parameters import validate_parameter_overrides
 
         file_info = validate_cad_upload_bytes(
             filename,
@@ -218,12 +226,33 @@ class UnifiedAnalysisOrchestrator:
             allowed_extensions={".step", ".stp"},
             unsupported_message="CNC Machining workflow requires STEP (.step, .stp) CAD files.",
         )
+        if assembly_plan is not None:
+            if not isinstance(assembly_plan, dict):
+                raise ValueError("'assembly_plan' must be a JSON object.")
+            mode_val = assembly_plan.get("classification_mode")
+            if mode_val not in {
+                "one_solid_per_part",
+                "custom_groups",
+                "uncertain_manual_review",
+            }:
+                raise ValueError(
+                    "Unsupported assembly classification_mode; expected 'one_solid_per_part', "
+                    "'custom_groups', or 'uncertain_manual_review'."
+                )
+        cleaned_param_ovr = validate_parameter_overrides(parameter_overrides)
         resolved = resolve_analysis_settings(
             self.storage,
             material=material,
             quantity=quantity,
             shop_profile=shop_profile,
+            stock_type=stock_type,
+            stock_dimensions=stock_dimensions,
+            stock_price_per_kg=stock_price_per_kg,
+            machine_id=machine_id,
         )
+        resolved["assembly_plan"] = assembly_plan
+        resolved["parameter_overrides"] = cleaned_param_ovr or None
+        selected_machine = resolved.get("selected_machine_profile")
         return self._submit_job(
             workflow="cnc_machining",
             file_info=file_info,
@@ -233,6 +262,12 @@ class UnifiedAnalysisOrchestrator:
                 "material": resolved["material"],
                 "quantity": resolved["quantity"],
                 "shop_profile": resolved["shop_profile"],
+                "machine_id": selected_machine["machine_id"] if selected_machine else None,
+                "stock_type": resolved.get("stock_type"),
+                "stock_dimensions": resolved.get("stock_dimensions"),
+                "stock_price_per_kg": resolved.get("stock_price_per_kg"),
+                "has_assembly_plan": assembly_plan is not None,
+                "has_parameter_overrides": bool(cleaned_param_ovr),
             },
             resolved=resolved,
             project_id=project_id,
@@ -249,6 +284,9 @@ class UnifiedAnalysisOrchestrator:
         application_intent: str | None = None,
         shop_profile: str | None = None,
         project_id: str | None = None,
+        stock_type: str | None = None,
+        stock_dimensions: dict[str, Any] | None = None,
+        stock_price_per_kg: float | None = None,
         mode: str = "sync",
     ) -> dict[str, Any]:
         """Submit a cross-process Manufacturing Intelligence comparison job."""
@@ -260,6 +298,9 @@ class UnifiedAnalysisOrchestrator:
             quantity=quantity,
             application_intent=application_intent,
             shop_profile=shop_profile,
+            stock_type=stock_type,
+            stock_dimensions=stock_dimensions,
+            stock_price_per_kg=stock_price_per_kg,
         )
         return self._submit_job(
             workflow="intelligence",
@@ -271,6 +312,8 @@ class UnifiedAnalysisOrchestrator:
                 "quantity": resolved["quantity"],
                 "application_intent": resolved["application_intent"],
                 "shop_profile": resolved["shop_profile"],
+                "stock_type": resolved.get("stock_type"),
+                "stock_dimensions": resolved.get("stock_dimensions"),
             },
             resolved=resolved,
             project_id=project_id,
@@ -345,6 +388,7 @@ class UnifiedAnalysisOrchestrator:
                         job_record=snapshot,
                         file_info=file_info,
                         printing_data=printing_data,
+                        parameter_provenance=resolved.get("parameter_provenance"),
                     )
                     return self.storage.complete_job(
                         job_id,
@@ -371,8 +415,17 @@ class UnifiedAnalysisOrchestrator:
                             if resolved["shop_profile"]
                             else None
                         ),
+                        custom_cnc_machine=resolved.get("custom_cnc_machine"),
+                        interpretation_config=resolved.get("cnc_interpretation_config"),
                         time_settings=resolved["cnc_time_settings"],
                         cost_settings=resolved["cnc_cost_settings"],
+                        stock_type=resolved.get("stock_type"),
+                        stock_dimensions=resolved.get("stock_dimensions"),
+                        assembly_plan=resolved.get("assembly_plan"),
+                        parameter_overrides=resolved.get("parameter_overrides"),
+                        configured_cutting_data=resolved.get("cnc_cutting_data_overrides"),
+                        machine_profile=resolved.get("selected_machine_profile"),
+                        available_machine_profiles=resolved.get("cnc_machine_profiles"),
                     )
                     completed_stages.extend(["running_cnc_engine", "finalizing"])
                     snapshot = self.storage.get_job(job_id, include_result=False)
@@ -380,8 +433,10 @@ class UnifiedAnalysisOrchestrator:
                     snapshot["current_stage"] = "completed"
                     snapshot["completed_stages"] = list(completed_stages)
 
-                    avg_conf = cnc_data["feature_interpretation"]["part_summary"].get(
-                        "average_confidence_score"
+                    avg_conf = (
+                        (cnc_data.get("feature_interpretation") or {})
+                        .get("part_summary", {})
+                        .get("average_confidence_score")
                     )
                     conf_label = (
                         "high"
@@ -393,6 +448,7 @@ class UnifiedAnalysisOrchestrator:
                         job_record=snapshot,
                         file_info=file_info,
                         cnc_data=cnc_data,
+                        parameter_provenance=resolved.get("parameter_provenance"),
                     )
                     return self.storage.complete_job(
                         job_id,
@@ -420,8 +476,11 @@ class UnifiedAnalysisOrchestrator:
                         cad_path,
                         material=resolved["material"],
                         quantity=resolved["quantity"],
+                        interpretation_config=resolved.get("cnc_interpretation_config"),
                         time_settings=resolved["cnc_time_settings"],
                         cost_settings=resolved["cnc_cost_settings"],
+                        stock_type=resolved.get("stock_type"),
+                        stock_dimensions=resolved.get("stock_dimensions"),
                     )
                     completed_stages.append("running_cnc_engine")
 

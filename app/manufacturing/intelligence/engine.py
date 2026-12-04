@@ -17,6 +17,7 @@ from app.manufacturing.printing.analysis import (
 )
 from app.manufacturing.printing.cost import estimate_cost, parse_print_time
 from app.manufacturing.printing.slicer import slice_stl
+from app.manufacturing.shared.validation import check_bounding_envelope
 
 
 METAL_MATERIALS = {
@@ -158,21 +159,12 @@ def _check_envelope_fit(
 ) -> dict[str, Any]:
     """Check whether part dimensions fit inside a configured machine envelope."""
 
-    if envelope_mm is None:
-        return {"status": "not_configured", "fits": None}
-    if not dimensions_mm:
-        return {"status": "dimensions_missing", "fits": None}
-
-    part_sorted = sorted(float(dimensions_mm[a]) for a in ("x", "y", "z"))
-    env_sorted = sorted(float(envelope_mm[a]) for a in ("x", "y", "z"))
-    fits_oriented = all(p <= e + 1e-6 for p, e in zip(part_sorted, env_sorted))
-
-    return {
-        "status": "checked",
-        "fits": fits_oriented,
-        "part_dimensions_mm": dimensions_mm,
-        "envelope_mm": envelope_mm,
-    }
+    return check_bounding_envelope(
+        dimensions_mm,
+        envelope_mm,
+        z_locked=False,
+        envelope_field="envelope_mm",
+    )
 
 
 def _extract_printing_summary(

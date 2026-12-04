@@ -161,11 +161,64 @@ def build_unified_platform_result(
     }
 
 
+def _collect_missing_calibration_inputs(
+    *,
+    workflow: str,
+    provenance: dict[str, Any] | None,
+    envelope_check: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """List key shop/machine inputs currently relying on baseline Pragma defaults."""
+
+    missing: list[dict[str, str]] = []
+    if not isinstance(provenance, dict):
+        return missing
+
+    if workflow == "3d_printing":
+        p_cost = provenance.get("printing_cost_settings") or {}
+        if p_cost and all(src == "default" for src in p_cost.values()):
+            missing.append(
+                {
+                    "key": "printing_cost_settings",
+                    "status": "using_default",
+                    "description": "3D printing machine, electricity, labor, overhead, and markup rates are using baseline Pragma defaults (not yet calibrated to shop actuals).",
+                }
+            )
+    elif workflow == "cnc_machining":
+        c_cost = provenance.get("cnc_cost_settings") or {}
+        c_time = provenance.get("cnc_time_settings") or {}
+        if c_cost and all(src == "default" for src in c_cost.values()):
+            missing.append(
+                {
+                    "key": "cnc_cost_settings",
+                    "status": "using_default",
+                    "description": "CNC hourly machine, setup, tooling, labor, overhead, and markup rates are using baseline Pragma defaults.",
+                }
+            )
+        if c_time and all(src == "default" for src in c_time.values()):
+            missing.append(
+                {
+                    "key": "cnc_time_settings",
+                    "status": "using_default",
+                    "description": "CNC MRR, rapid positioning, setup, and tool-change parameters are using baseline Pragma defaults.",
+                }
+            )
+        if isinstance(envelope_check, dict) and envelope_check.get("fits") is None:
+            missing.append(
+                {
+                    "key": "cnc_machine_envelope",
+                    "status": "not_configured",
+                    "description": "No CNC machine work envelope is configured for dimensional fit checking.",
+                }
+            )
+    return missing
+
+
 def build_printing_workflow_result(
     *,
     job_record: dict[str, Any],
     file_info: dict[str, Any],
     printing_data: dict[str, Any],
+    parameter_provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the dedicated 3D Printing workflow result payload."""
 
@@ -173,7 +226,9 @@ def build_printing_workflow_result(
     cons = printing_data.get("material_consumption") or {}
     timing = printing_data.get("estimated_print_time") or {}
     cost = printing_data.get("cost_estimate") or {}
+    pricing_model = cost.get("pricing_model") or {}
     qty = cost.get("quantity")
+    env_check = (printing_data.get("printability") or {}).get("envelope_check")
 
     quotation = {
         "process": "3d_printing",
@@ -186,6 +241,7 @@ def build_printing_workflow_result(
         "currency": cost.get("currency", "INR"),
         "unit_price": cost.get("unit_selling_price"),
         "total_price": cost.get("batch_selling_price"),
+        "cost_model": pricing_model,
         "unit_manufacturing_time_sec": timing.get("unit_print_time_sec"),
         "unit_manufacturing_time_text": timing.get("unit_print_time_text"),
         "setup_time_sec": None,
@@ -215,9 +271,16 @@ def build_printing_workflow_result(
                 if unit_wt is not None
                 else "Slicer-derived filament consumption from the configured slicing profile.",
                 f"Selected material: {quotation['material_label']}.",
-                "Current 3D printing cost configuration (material, machine, electricity, labor, overhead, and profit settings).",
+                "Current 3D printing cost configuration (material, machine, electricity, labor, overhead, and cost-plus profit markup settings).",
             ],
         },
+        "pricing_model": pricing_model,
+        "parameter_provenance": parameter_provenance or {},
+        "missing_inputs": _collect_missing_calibration_inputs(
+            workflow="3d_printing",
+            provenance=parameter_provenance,
+            envelope_check=env_check,
+        ),
     }
 
     warnings = list(printing_data.get("warnings") or [])
@@ -275,20 +338,133 @@ def build_cnc_workflow_result(
     job_record: dict[str, Any],
     file_info: dict[str, Any],
     cnc_data: dict[str, Any],
+    parameter_provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the dedicated CNC Machining workflow result payload."""
 
     geom = cnc_data.get("geometry") or {}
+
+    # Phase 6.2 Confirmed / Manual-Review Multi-Solid Assembly Quotation Branch
+    if cnc_data.get("confirmed_assembly") is not None:
+        asm_result = cnc_data["confirmed_assembly"]
+        totals = asm_result.get("totals") or {}
+        val_status = asm_result.get("assembly_validation_status")
+        cfg_qty = ((job_record.get("config") or {}).get("quantity")) or 1
+        cfg_mat = ((job_record.get("config") or {}).get("material")) or "aluminum_6061"
+        shop_label = (cnc_data.get("shop_profile") or {}).get("label") or "Standard Shop"
+
+        quotation = {
+            "process": "cnc_machining",
+            "process_label": "CNC Machining (Multi-Solid Assembly)",
+            "model_filename": file_info["filename"],
+            "file_type": file_info["file_type"],
+            "material_key": cfg_mat,
+            "material_label": cfg_mat,
+            "quantity": cfg_qty,
+            "currency": totals.get("currency", "INR"),
+            "unit_price": None,
+            "total_price": totals.get("total_selling_price"),
+            "is_partial_estimate": bool(asm_result.get("is_partial_estimate", False)),
+            "unit_manufacturing_time_sec": None,
+            "setup_time_sec": None,
+            "total_manufacturing_time_sec": totals.get("total_estimated_machining_time_sec"),
+            "total_manufacturing_time_basis": (
+                "sum_of_confirmed_parts" if totals else None
+            ),
+            "material_consumption_summary": {
+                "total_raw_stock_weight_kg": totals.get("total_raw_stock_weight_kg"),
+            },
+            "assembly_analysis": asm_result,
+            "machine_analysis": cnc_data.get("machine_analysis"),
+            "operations_summary": [],
+        }
+
+        transparency = {
+            "basis_statement": CNC_TRANSPARENCY_STATEMENT,
+            "how_calculated": {
+                "title": "How this assembly estimate was calculated",
+                "assumptions": list(asm_result.get("assumptions") or []) + [
+                    f"Default shop rate context: {shop_label} unless overridden per component."
+                ],
+            },
+            "parameter_provenance": parameter_provenance or {},
+            "missing_inputs": _collect_missing_calibration_inputs(
+                workflow="cnc_machining",
+                provenance=parameter_provenance,
+                envelope_check=cnc_data.get("envelope_check"),
+            ),
+        }
+
+        warnings = filter_relevant_cnc_warnings(list(cnc_data.get("warnings") or []))
+        result = {
+            "schema_version": PLATFORM_SCHEMA_VERSION,
+            "analysis_id": job_record["job_id"],
+            "workflow": "cnc_machining",
+            "process": "cnc_machining",
+            "assembly_mode": cnc_data.get("assembly_mode", "confirmed_per_part"),
+            "status": "completed",
+            "metadata": {
+                "created_at": job_record["created_at"],
+                "started_at": job_record.get("started_at"),
+                "completed_at": job_record.get("completed_at"),
+                "project_id": job_record.get("project_id"),
+                "engine": cnc_data["engine"],
+                "shop_profile": cnc_data["shop_profile"],
+                "machine_spec": cnc_data.get("machine_spec"),
+            },
+            "job": {
+                "job_id": job_record["job_id"],
+                "status": job_record["status"],
+                "current_stage": job_record["current_stage"],
+                "completed_stages": job_record["completed_stages"],
+                "error": job_record.get("error_detail"),
+            },
+            "file": {
+                "filename": file_info["filename"],
+                "file_type": file_info["file_type"],
+                "file_size_bytes": file_info["file_size_bytes"],
+                "file_hash_sha256": file_info["file_hash"],
+            },
+            "quotation": quotation,
+            "transparency": transparency,
+            "envelope_check": cnc_data["envelope_check"],
+            "machine_analysis": cnc_data.get("machine_analysis"),
+            "geometry": geom,
+            "assembly_analysis": asm_result,
+            "feature_interpretation": None,
+            "machining_time": None,
+            "stock_analysis": None,
+            "cost_estimate": {
+                "currency": totals.get("currency", "INR"),
+                "quantity": cfg_qty,
+                "assembly_validation_status": val_status,
+                "assembly_totals": totals or None,
+            },
+            "warnings": warnings,
+            "limitations": cnc_data["limitations"],
+        }
+        validation = validate_workflow_estimate(result)
+        result["validation"] = validation
+        if not validation["valid"]:
+            warnings.append(
+                "Estimate consistency check flagged missing or inconsistent values; please review the breakdown details."
+            )
+        return result
+
     interp = cnc_data.get("feature_interpretation") or {}
     part_sum = interp.get("part_summary") or {}
     op_sum = interp.get("operation_summary") or {}
     timing = cnc_data.get("machining_time") or {}
     tb = timing.get("time_breakdown") or {}
+    time_model = timing.get("time_model") or {}
     cost = cnc_data.get("cost_estimate") or {}
     cb = cost.get("cost_breakdown") or {}
+    pricing_model = cost.get("pricing_model") or {}
     batch = cost.get("batch_summary") or {}
     mat = cost.get("material") or {}
+    stock_analysis = cnc_data.get("stock_analysis") or cost.get("stock_analysis") or {}
     qty = cost.get("quantity")
+    asm = geom.get("assembly_analysis")
 
     cycle_sec = tb.get("cycle_time_per_part_sec")
     setup_sec = tb.get("setup_time_sec")
@@ -321,23 +497,49 @@ def build_cnc_workflow_result(
         "total_price": batch.get("total_selling_price"),
         "unit_price_range": price_range,
         "total_price_range": batch_range,
+        "cost_model": pricing_model,
         "unit_manufacturing_time_sec": cycle_sec,
         "setup_time_sec": setup_sec,
         "total_manufacturing_time_sec": total_batch_time_sec,
         "total_manufacturing_time_basis": (
             "shared_setup_plus_unit_cycles" if total_batch_time_sec is not None else None
         ),
+        "time_components": {
+            "setup_time_sec": setup_sec,
+            "tool_change_time_sec": tb.get("tool_change_time_sec"),
+            "facing_time_sec": tb.get("facing_time_sec"),
+            "bulk_roughing_time_sec": tb.get("bulk_roughing_time_sec"),
+            "feature_cutting_time_sec": tb.get("feature_cutting_time_sec"),
+            "operation_machining_time_sec": tb.get("operation_machining_time_sec"),
+            "rapid_and_positioning_time_sec": tb.get("rapid_and_positioning_time_sec"),
+            "additional_process_time_sec": tb.get("additional_process_time_sec", 0.0),
+            "cycle_time_per_part_sec": cycle_sec,
+            "total_production_time_sec": total_batch_time_sec,
+            "time_model": time_model,
+        },
         "material_consumption_summary": {
             "stock_mass_g": mat.get("stock_mass_g"),
+            "stock_weight_kg": stock_analysis.get("stock_weight_kg") or mat.get("stock_weight_kg"),
             "finished_part_mass_g": mat.get("finished_part_mass_g"),
+            "finished_part_weight_kg": stock_analysis.get("finished_part_weight_kg") or mat.get("finished_part_weight_kg"),
+            "stock_volume_cm3": stock_analysis.get("stock_volume_cm3"),
+            "finished_part_volume_cm3": stock_analysis.get("finished_part_volume_cm3"),
+            "material_utilization_percent": stock_analysis.get("material_utilization_percent"),
+            "theoretical_waste_percent": stock_analysis.get("theoretical_waste_percent"),
         },
+        "stock_analysis": stock_analysis,
+        "machining_parameters": cnc_data.get("machining_parameters"),
+        "machine_analysis": cnc_data.get("machine_analysis"),
         "operations_summary": operations,
+        "assembly_analysis": asm,
     }
 
     dims = geom.get("dimensions_mm") or {}
     feat_count = part_sum.get("cylindrical_feature_count", 0)
     ops_text = ", ".join(op.replace("_", " ") for op in operations)
     shop_label = (cnc_data.get("shop_profile") or {}).get("label") or "Standard Shop"
+    stock_label = str(stock_analysis.get("stock_type") or "legacy_bounding_box").replace("_", " ")
+    stock_method = str(stock_analysis.get("calculation_method") or "legacy_bounding_box_allowance").replace("_", " ")
 
     transparency = {
         "basis_statement": CNC_TRANSPARENCY_STATEMENT,
@@ -348,10 +550,18 @@ def build_cnc_workflow_result(
                 f"Detected features: {feat_count} cylindrical feature(s) interpreted from CAD surfaces.",
                 f"Inferred operations: {ops_text}.",
                 "Estimated machining time: single-part cycle time plus shared job setup time.",
-                f"Selected material: {quotation['material_label']} (raw stock envelope estimation).",
-                f"Current cost configuration: {shop_label} machine, setup, tooling, labor, overhead, and margin rates.",
+                f"Selected material: {quotation['material_label']} using {stock_label} ({stock_method}).",
+                f"Current cost configuration: {shop_label} machine, setup, tooling, labor, overhead, and cost-plus profit markup rates.",
             ],
         },
+        "pricing_model": pricing_model,
+        "time_model": time_model,
+        "parameter_provenance": parameter_provenance or {},
+        "missing_inputs": _collect_missing_calibration_inputs(
+            workflow="cnc_machining",
+            provenance=parameter_provenance,
+            envelope_check=cnc_data.get("envelope_check"),
+        ),
     }
 
     warnings = filter_relevant_cnc_warnings(list(cnc_data.get("warnings") or []))
@@ -373,6 +583,7 @@ def build_cnc_workflow_result(
             "project_id": job_record.get("project_id"),
             "engine": cnc_data["engine"],
             "shop_profile": cnc_data["shop_profile"],
+            "machine_spec": cnc_data.get("machine_spec"),
         },
         "job": {
             "job_id": job_record["job_id"],
@@ -391,8 +602,12 @@ def build_cnc_workflow_result(
         "transparency": transparency,
         "envelope_check": cnc_data["envelope_check"],
         "geometry": cnc_data["geometry"],
+        "assembly_analysis": asm,
         "feature_interpretation": cnc_data["feature_interpretation"],
         "machining_time": cnc_data["machining_time"],
+        "machining_parameters": cnc_data.get("machining_parameters"),
+        "machine_analysis": cnc_data.get("machine_analysis"),
+        "stock_analysis": stock_analysis,
         "cost_estimate": cnc_data["cost_estimate"],
         "warnings": warnings,
         "limitations": cnc_data["limitations"],

@@ -197,11 +197,82 @@
             </div>
 
             <label class="field">
+              <span>CNC Machine Profile (Optional)</span>
+              <select id="cncMachine"></select>
+            </label>
+            <div id="cncMachinePreview" class="muted small hidden" style="padding:8px 10px; border:1px solid var(--border); border-radius:8px;"></div>
+
+            <label class="field">
+              <span>Raw Stock Model</span>
+              <select id="cncStockType">
+                <option value="">Default (Bounding Box + Allowance)</option>
+              </select>
+            </label>
+
+            <div id="cncStockDimsContainer" class="form-row hidden"></div>
+
+            <label class="field">
+              <span>Material Price Override (INR/kg, Optional)</span>
+              <input id="cncStockPriceOverride" type="number" min="0" step="any" placeholder="Use selected material preset" />
+            </label>
+
+            <label class="field">
               <span>Project (Optional)</span>
               <select id="cncProject" class="project-dropdown">
                 <option value="">None (Standalone Quote)</option>
               </select>
             </label>
+
+            <details class="advanced-toggle">
+              <summary>Tool &amp; Cutting Parameter Overrides (Optional)</summary>
+              <div class="advanced-fields">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Tool Material</span>
+                    <select id="cncParamToolMaterial">
+                      <option value="">Default (Reference Tool)</option>
+                      <option value="carbide">Solid / Indexable Carbide</option>
+                      <option value="hss">HSS / Cobalt HSS</option>
+                      <option value="custom_unconfigured">Custom / Unconfigured (Missing-Data Check)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Tool Diameter (mm)</span>
+                    <input id="cncParamDiameter" type="number" min="0.01" step="any" placeholder="Auto / Feature Ø" />
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Cutting Edges / Teeth (z)</span>
+                    <input id="cncParamTeeth" type="number" min="1" step="1" placeholder="Default" />
+                  </label>
+                  <label class="field">
+                    <span>Cutting Speed Vc (m/min)</span>
+                    <input id="cncParamVc" type="number" min="0.01" step="any" placeholder="Reference" />
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Feed / Tooth fz (mm, Milling)</span>
+                    <input id="cncParamFz" type="number" min="0.001" step="any" placeholder="Reference" />
+                  </label>
+                  <label class="field">
+                    <span>Feed / Rev f (mm, Drill/Turn)</span>
+                    <input id="cncParamFrev" type="number" min="0.001" step="any" placeholder="Reference" />
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Axial Depth of Cut ap (mm)</span>
+                    <input id="cncParamAp" type="number" min="0.001" step="any" placeholder="Reference" />
+                  </label>
+                  <label class="field">
+                    <span>Radial Width of Cut ae (mm)</span>
+                    <input id="cncParamAe" type="number" min="0.001" step="any" placeholder="Reference" />
+                  </label>
+                </div>
+              </div>
+            </details>
 
             <details class="advanced-toggle">
               <summary>Processing Options</summary>
@@ -467,10 +538,95 @@
               <select id="cfgShopProfile"></select>
             </label>
           </div>
-          <label class="field" style="max-width: 240px;">
-            <span>Default Quantity</span>
-            <input id="cfgQuantity" type="number" min="1" step="1" value="1" />
-          </label>
+          <div class="form-row">
+            <label class="field">
+              <span>Default CNC Machine Profile</span>
+              <select id="cfgCncMachine"></select>
+            </label>
+            <label class="field">
+              <span>Default Quantity</span>
+              <input id="cfgQuantity" type="number" min="1" step="1" value="1" />
+            </label>
+          </div>
+
+          <details class="accordion">
+            <summary class="accordion-trigger">
+              <span>Shop Rate &amp; Calibration Overrides</span>
+              <span class="accordion-meta">
+                <span id="cfgProvenanceBadge" class="tag">Using Defaults</span>
+                <span class="chevron" aria-hidden="true"></span>
+              </span>
+            </summary>
+            <div class="accordion-body">
+              <p class="small muted" style="margin-top: 0;">
+                Leave any field blank to inherit the selected shop profile or Pragma baseline default.
+              </p>
+              <div class="sub-heading" style="margin-top: 8px;">CNC Machining Rates</div>
+              <div class="form-row">
+                <label class="field">
+                  <span>CNC Machine Rate (INR/hr)</span>
+                  <input id="cfgCncMachineRate" type="number" min="0" step="any" />
+                </label>
+                <label class="field">
+                  <span>CNC Setup Rate (INR/hr)</span>
+                  <input id="cfgCncSetupRate" type="number" min="0" step="any" />
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>CNC Labor Rate / Part (INR)</span>
+                  <input id="cfgCncLaborRate" type="number" min="0" step="any" />
+                </label>
+                <label class="field">
+                  <span>CNC Tooling Cost / Tool (INR)</span>
+                  <input id="cfgCncToolingRate" type="number" min="0" step="any" />
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>CNC Overhead (%)</span>
+                  <input id="cfgCncOverheadPct" type="number" min="0" step="any" />
+                </label>
+                <label class="field">
+                  <span>CNC Cost-Plus Profit Markup (%)</span>
+                  <input id="cfgCncMarkupPct" type="number" min="0" step="any" />
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>Additional Process Time / Part (s)</span>
+                  <input id="cfgCncAdditionalSec" type="number" min="0" step="any" />
+                </label>
+                <label class="field">
+                  <span>Additional Process Cost / Part (INR)</span>
+                  <input id="cfgCncAdditionalCost" type="number" min="0" step="any" />
+                </label>
+              </div>
+
+              <div class="sub-heading">3D Printing Rates</div>
+              <div class="form-row">
+                <label class="field">
+                  <span>3D Printer Machine Rate (INR/hr)</span>
+                  <input id="cfgPrintMachineRate" type="number" min="0" step="any" />
+                </label>
+                <label class="field">
+                  <span>Filament Price / Gram (INR/g)</span>
+                  <input id="cfgPrintFilamentRate" type="number" min="0" step="any" />
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>3D Printing Overhead (%)</span>
+                  <input id="cfgPrintOverheadPct" type="number" min="0" step="any" />
+                </label>
+                <label class="field">
+                  <span>3D Printing Profit Markup (%)</span>
+                  <input id="cfgPrintMarkupPct" type="number" min="0" step="any" />
+                </label>
+              </div>
+            </div>
+          </details>
+
           <div id="configFeedback" class="feedback hidden"></div>
           <div>
             <button class="btn btn-primary" type="submit" style="max-width: 240px;">Save Preferences</button>

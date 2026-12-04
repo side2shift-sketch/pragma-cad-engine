@@ -83,9 +83,19 @@ def update_platform_config(
 ):
     """Validate and persist platform user configuration overrides."""
 
+    from app.core.config import list_configured_cnc_machines
+    from app.manufacturing.cnc.machine import resolve_machine_profile
+
     storage = get_storage(request)
     try:
         cleaned = validate_platform_overrides(payload)
+        if cleaned.get("default_cnc_machine_id") is not None:
+            merged_machines = dict(list_configured_cnc_machines(storage))
+            merged_machines.update(cleaned.get("cnc_machine_profiles") or {})
+            resolve_machine_profile(
+                cleaned["default_cnc_machine_id"],
+                custom_profiles=merged_machines,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

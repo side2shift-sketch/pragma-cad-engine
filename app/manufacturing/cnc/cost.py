@@ -46,6 +46,7 @@ DEFAULT_CNC_COST_SETTINGS = {
     "electricity_rate_per_kwh": 8.0,
     "tooling_cost_per_tool": 25.0,
     "labor_cost_per_part": 40.0,
+    "additional_process_cost_per_part": 0.0,
     "overhead_percent": 15.0,
     "profit_margin_percent": 20.0,
 }
@@ -119,6 +120,7 @@ def _compute_unit_cost_breakdown(
         * config["electricity_rate_per_kwh"]
     )
     labor_cost = float(config["labor_cost_per_part"])
+    additional_process_cost = float(config["additional_process_cost_per_part"])
 
     base_cost = (
         material_cost
@@ -127,6 +129,7 @@ def _compute_unit_cost_breakdown(
         + electricity_cost
         + tooling_cost_per_part
         + labor_cost
+        + additional_process_cost
     )
     overhead_cost = base_cost * config["overhead_percent"] / 100.0
     production_cost = base_cost + overhead_cost
@@ -140,6 +143,7 @@ def _compute_unit_cost_breakdown(
         "electricity_cost": round(electricity_cost, 2),
         "tooling_cost_per_part": round(tooling_cost_per_part, 2),
         "labor_cost": round(labor_cost, 2),
+        "additional_process_cost_per_part": round(additional_process_cost, 2),
         "base_cost": round(base_cost, 2),
         "overhead_cost": round(overhead_cost, 2),
         "production_cost": round(production_cost, 2),
@@ -152,12 +156,15 @@ def estimate_cnc_cost(
     machining_time_result,
     quantity=1,
     settings=None,
+    stock_result=None,
 ):
     """
     Calculate preliminary CNC machining cost from `estimate_cnc_machining_time` output.
 
-    Amortizes setup and tooling costs across `quantity` and propagates machining-time
-    uncertainty bounds into a per-part and batch selling-price range.
+    When `stock_result` is provided (from `cnc.stock.resolve_stock_model`), uses the
+    selected raw stock geometry volume for material procurement weight and cost while
+    preserving all machining time, setup, labor, tooling, electricity, overhead, and
+    profit formulas.
     """
 
     if not isinstance(machining_time_result, dict):
@@ -181,13 +188,32 @@ def estimate_cnc_cost(
     material_key, _ = validate_material(material_key_raw)
     material_rate = CNC_MATERIAL_RATES[material_key]
 
+    density_g_cm3 = material_rate.get("density_g_per_cm3")
+    if (
+        isinstance(density_g_cm3, bool)
+        or not isinstance(density_g_cm3, (int, float))
+        or not math.isfinite(density_g_cm3)
+        or float(density_g_cm3) <= 0
+    ):
+        raise ValueError(
+            f"Material density for '{material_key}' is missing or invalid."
+        )
+    density_g_cm3 = float(density_g_cm3)
+    density_source = "pragma_material_preset"
+
     stock_summary = machining_time_result["stock_and_bulk_summary"]
     setup_summary = machining_time_result["setup_summary"]
     time_breakdown = machining_time_result["time_breakdown"]
 
-    stock_volume_cm3 = float(stock_summary["stock_volume_cm3"])
-    if stock_volume_cm3 <= 0:
-        raise ValueError("Stock volume must be positive.")
+    if stock_result is not None:
+        if not isinstance(stock_result, dict):
+            raise ValueError("stock_result must be a dictionary.")
+        stock_volume_cm3 = float(stock_result["stock_volume_cm3"])
+    else:
+        stock_volume_cm3 = float(stock_summary["stock_volume_cm3"])
+
+    if not math.isfinite(stock_volume_cm3) or stock_volume_cm3 <= 0:
+        raise ValueError("Stock volume must be positive and finite.")
 
     cycle_sec = float(time_breakdown["cycle_time_per_part_sec"])
     setup_sec = float(time_breakdown["setup_time_sec"])
@@ -198,19 +224,41 @@ def estimate_cnc_cost(
     if distinct_tools < 0:
         raise ValueError("Distinct tool count cannot be negative.")
 
-    price_per_kg = (
-        config["material_price_per_kg"]
-        if config["material_price_per_kg"] is not None
-        else material_rate["stock_price_per_kg_inr"]
-    )
+    if config["material_price_per_kg"] is not None:
+        price_per_kg = float(config["material_price_per_kg"])
+        price_source = "client_configured"
+        legacy_price_source = "configured"
+    else:
+        preset_price = material_rate.get("stock_price_per_kg_inr")
+        if (
+            isinstance(preset_price, bool)
+            or not isinstance(preset_price, (int, float))
+            or not math.isfinite(preset_price)
+            or float(preset_price) < 0
+        ):
+            raise ValueError(
+                f"Material price per kg for '{material_key}' is missing or invalid."
+            )
+        price_per_kg = float(preset_price)
+        price_source = "pragma_default_preset"
+        legacy_price_source = "default_preset"
 
-    stock_mass_g = stock_volume_cm3 * material_rate["density_g_per_cm3"]
+    stock_mass_g = stock_volume_cm3 * density_g_cm3
     stock_mass_kg = stock_mass_g / 1000.0
     material_cost = stock_mass_kg * price_per_kg
 
-    part_volume_cm3 = stock_summary.get("part_volume_cm3")
+    part_volume_cm3 = (
+        stock_result.get("finished_part_volume_cm3")
+        if stock_result is not None
+        else stock_summary.get("part_volume_cm3")
+    )
     finished_mass_g = (
-        round(float(part_volume_cm3) * material_rate["density_g_per_cm3"], 3)
+        round(float(part_volume_cm3) * density_g_cm3, 3)
+        if part_volume_cm3 is not None
+        else None
+    )
+    finished_mass_kg = (
+        round((float(part_volume_cm3) * density_g_cm3) / 1000.0, 4)
         if part_volume_cm3 is not None
         else None
     )
@@ -255,6 +303,75 @@ def estimate_cnc_cost(
     resolved_settings = config.copy()
     resolved_settings["effective_material_price_per_kg"] = price_per_kg
 
+    nominal_selling = nominal_breakdown["selling_price"]
+    nominal_profit = nominal_breakdown["profit"]
+    gross_margin_pct = (
+        round((nominal_profit / nominal_selling) * 100.0, 2)
+        if nominal_selling > 0
+        else 0.0
+    )
+    parameter_provenance = {
+        key: ("configured" if (settings and key in settings and settings[key] is not None) else "default")
+        for key in config
+    }
+
+    if stock_result is not None:
+        stock_analysis = {
+            **stock_result,
+            "stock_weight_kg": round(stock_mass_kg, 4),
+            "finished_part_weight_kg": finished_mass_kg,
+            "stock_material_cost": round(material_cost, 2),
+            "currency": "INR",
+            "material_density_g_cm3": density_g_cm3,
+            "material_density_source": density_source,
+            "material_price_per_kg": price_per_kg,
+            "material_price_source": price_source,
+        }
+    else:
+        part_vol = float(part_volume_cm3) if part_volume_cm3 is not None else None
+        util_pct = (
+            round((part_vol / stock_volume_cm3) * 100.0, 2)
+            if part_vol is not None and stock_volume_cm3 > 0
+            else None
+        )
+        waste_cm3 = (
+            round(max(0.0, stock_volume_cm3 - part_vol), 3)
+            if part_vol is not None
+            else None
+        )
+        waste_pct = (
+            round(max(0.0, ((stock_volume_cm3 - part_vol) / stock_volume_cm3) * 100.0), 2)
+            if part_vol is not None and stock_volume_cm3 > 0
+            else None
+        )
+        stock_analysis = {
+            "stock_type": "legacy_bounding_box",
+            "stock_dimensions_mm": dict(stock_summary.get("stock_dimensions_mm") or {}),
+            "stock_volume_cm3": round(stock_volume_cm3, 3),
+            "finished_part_volume_cm3": part_vol,
+            "stock_weight_kg": round(stock_mass_kg, 4),
+            "finished_part_weight_kg": finished_mass_kg,
+            "material_utilization_percent": util_pct,
+            "theoretical_waste_volume_cm3": waste_cm3,
+            "theoretical_waste_percent": waste_pct,
+            "stock_material_cost": round(material_cost, 2),
+            "currency": "INR",
+            "material_density_g_cm3": density_g_cm3,
+            "material_density_source": density_source,
+            "material_price_per_kg": price_per_kg,
+            "material_price_source": price_source,
+            "calculation_method": "legacy_bounding_box_allowance",
+            "orientation_assumption": "axis_aligned_bounding_box_plus_allowance",
+            "per_part_stock_status": "not_applicable_single_solid",
+            "validation_status": "legacy_default_assumption",
+            "validation_messages": [
+                "No explicit stock model supplied; using bounding-box envelope with allowance."
+            ],
+            "assumptions": [
+                "Geometric waste estimate does not include kerf, workholding allowance, or real CAM scrap."
+            ],
+        }
+
     return {
         "estimation_mode": "preliminary_heuristic",
         "currency": "INR",
@@ -262,11 +379,17 @@ def estimate_cnc_cost(
         "material": {
             "key": material_key,
             "label": material_rate["label"],
-            "density_g_per_cm3": material_rate["density_g_per_cm3"],
+            "density_g_per_cm3": density_g_cm3,
+            "density_source": density_source,
             "stock_mass_g": round(stock_mass_g, 3),
+            "stock_weight_kg": round(stock_mass_kg, 4),
             "finished_part_mass_g": finished_mass_g,
+            "finished_part_weight_kg": finished_mass_kg,
             "stock_price_per_kg_inr": price_per_kg,
+            "stock_price_source": legacy_price_source,
+            "material_price_source": price_source,
         },
+        "stock_analysis": stock_analysis,
         "manufacturing": {
             "cycle_time_per_part_sec": round(cycle_sec, 2),
             "setup_time_total_sec": round(setup_sec, 2),
@@ -275,6 +398,20 @@ def estimate_cnc_cost(
             "setup_count": int(setup_summary.get("setup_count", 1)),
         },
         "cost_breakdown": nominal_breakdown,
+        "pricing_model": {
+            "currency": "INR",
+            "markup_basis": "cost_plus_markup",
+            "configured_profit_markup_percent": round(float(config["profit_margin_percent"]), 2),
+            "effective_gross_margin_percent": gross_margin_pct,
+            "overhead_basis": "percent_of_base_cost",
+            "configured_overhead_percent": round(float(config["overhead_percent"]), 2),
+            "machine_vs_machining_note": (
+                "Machine operating cost covers cycle time at machine_rate_per_hour; "
+                "setup cost covers one-time orientation setup amortized across quantity "
+                "(no double counting)."
+            ),
+            "parameter_provenance": parameter_provenance,
+        },
         "batch_summary": {
             "quantity": qty,
             "total_production_cost": round(
@@ -308,8 +445,14 @@ def estimate_cnc_cost_from_shape(
     time_settings=None,
     cost_settings=None,
     interpretation_config=None,
+    stock_type=None,
+    stock_dimensions=None,
+    allow_multi_solid_stock_override=False,
 ):
-    """Interpret, time-estimate, and cost-estimate a CadQuery solid shape."""
+    """Interpret, time-estimate, stock-resolve, and cost-estimate a CadQuery solid shape."""
+
+    from app.manufacturing.cnc.engine import extract_step_geometry_summary
+    from app.manufacturing.cnc.stock import resolve_stock_model
 
     time_result = estimate_cnc_time_from_shape(
         shape=shape,
@@ -317,10 +460,20 @@ def estimate_cnc_cost_from_shape(
         settings=time_settings,
         interpretation_config=interpretation_config,
     )
+    geometry = extract_step_geometry_summary(shape)
+    stock_result = resolve_stock_model(
+        part_geometry=geometry,
+        interpretation_result={"part_summary": {}},
+        machining_time_result=time_result,
+        stock_type=stock_type,
+        stock_dimensions=stock_dimensions,
+        allow_multi_solid_override=allow_multi_solid_stock_override,
+    )
     return estimate_cnc_cost(
         machining_time_result=time_result,
         quantity=quantity,
         settings=cost_settings,
+        stock_result=stock_result,
     )
 
 
@@ -331,6 +484,9 @@ def estimate_cnc_cost_from_step(
     time_settings=None,
     cost_settings=None,
     interpretation_config=None,
+    stock_type=None,
+    stock_dimensions=None,
+    allow_multi_solid_stock_override=False,
 ):
     """Load a STEP/STP file and calculate its preliminary CNC manufacturing cost."""
 
@@ -355,6 +511,9 @@ def estimate_cnc_cost_from_step(
         time_settings=time_settings,
         cost_settings=cost_settings,
         interpretation_config=interpretation_config,
+        stock_type=stock_type,
+        stock_dimensions=stock_dimensions,
+        allow_multi_solid_stock_override=allow_multi_solid_stock_override,
     )
     result["file_name"] = path.name
     return result

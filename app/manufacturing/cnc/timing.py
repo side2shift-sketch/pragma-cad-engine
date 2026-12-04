@@ -47,6 +47,7 @@ DEFAULT_MACHINING_TIME_SETTINGS = {
     "facing_stepover_mm": 20.0,
     "facing_feed_mm_per_min": 600.0,
     "facing_passes": 1,
+    "additional_process_time_per_part_sec": 0.0,
     "uncertainty_low_factor": 0.80,
     "uncertainty_high_factor": 1.35,
 }
@@ -459,6 +460,14 @@ def estimate_cnc_machining_time(
     tool_change_time_sec = distinct_tools * cfg["tool_change_time_sec"]
 
     feature_cutting_sec = sum(item["total_time_sec"] for item in feature_estimates)
+    operation_machining_time_sec = {}
+    for item in feature_estimates:
+        op_name = item["primary_operation"]
+        operation_machining_time_sec[op_name] = round(
+            operation_machining_time_sec.get(op_name, 0.0) + item["total_time_sec"],
+            2,
+        )
+
     total_cutting_sec = (
         feature_cutting_sec
         + bulk_info["facing_time_sec"]
@@ -467,11 +476,31 @@ def estimate_cnc_machining_time(
     rapid_overhead_sec = (
         total_cutting_sec * cfg["rapid_approach_overhead_factor"]
     )
+    additional_process_sec = float(cfg["additional_process_time_per_part_sec"])
 
     cycle_time_sec = (
-        total_cutting_sec + rapid_overhead_sec + tool_change_time_sec
+        total_cutting_sec
+        + rapid_overhead_sec
+        + tool_change_time_sec
+        + additional_process_sec
     )
     total_with_setup_sec = cycle_time_sec + setup_time_sec
+
+    parameter_provenance = {
+        key: ("configured" if (settings and key in settings and settings[key] is not None) else "default")
+        for key in cfg
+    }
+    time_assumptions = [
+        f"Material machinability factor {machinability:.2f} applied to cutting feeds and MRR ({material_info['label']}).",
+        f"Job setup = {cfg['base_job_setup_min']:.1f} min base + {setup_count} axis orientation(s) × {cfg['setup_time_per_orientation_min']:.1f} min.",
+        f"Tool-change allowance = {distinct_tools} distinct tool(s) × {cfg['tool_change_time_sec']:.1f} s.",
+        f"Rapid/approach positioning overhead = {cfg['rapid_approach_overhead_factor'] * 100:.0f}% of total cutting time.",
+        f"Stock billet allowance = {cfg['stock_allowance_per_side_mm']:.1f} mm per side.",
+    ]
+    if additional_process_sec > 0:
+        time_assumptions.append(
+            f"Additional per-part process allowance = {additional_process_sec:.1f} s."
+        )
 
     # Widen upper uncertainty bound when unmodeled or low-confidence factors exist
     uncertainties = list(interpretation_result.get("part_uncertainties") or [])
@@ -533,11 +562,19 @@ def estimate_cnc_machining_time(
             "total_cutting_time_sec": round(total_cutting_sec, 2),
             "rapid_and_positioning_time_sec": round(rapid_overhead_sec, 2),
             "tool_change_time_sec": round(tool_change_time_sec, 2),
+            "additional_process_time_sec": round(additional_process_sec, 2),
+            "operation_machining_time_sec": operation_machining_time_sec,
             "cycle_time_per_part_sec": round(cycle_time_sec, 2),
             "cycle_time_per_part_min": round(cycle_time_sec / 60.0, 2),
             "setup_time_sec": round(setup_time_sec, 2),
             "total_time_with_setup_sec": round(total_with_setup_sec, 2),
             "total_time_with_setup_min": round(total_with_setup_sec / 60.0, 2),
+        },
+        "time_model": {
+            "estimation_basis": "preliminary_heuristic_mrr_and_feed",
+            "units": "seconds",
+            "parameter_provenance": parameter_provenance,
+            "assumptions": time_assumptions,
         },
         "uncertainty_range": {
             "low_factor": round(low_factor, 2),

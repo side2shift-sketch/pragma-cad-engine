@@ -1,15 +1,21 @@
 import math
+import time
 from pathlib import Path
 
 import cadquery as cq
 
 from app.manufacturing.cnc.features import (
+    ShapeFeatureIndex,
     analyze_cylindrical_candidate,
     get_cylinder_axis,
     get_coordinate,
     get_shared_edges,
     is_circular_bottom_face,
 )
+
+MAX_CNC_FACES = 25000
+MAX_CNC_CYLINDRICAL_FACES = 5000
+MAX_FEATURE_RECOGNITION_SEC = 60.0
 
 
 DEFAULT_INTERPRETATION_CONFIG = {
@@ -880,49 +886,67 @@ def interpret_cylindrical_feature(
     center_position = _extract_center_position(candidate)
     circularity = _analyze_circularity(candidate, cfg)
 
-    ld_ratio = (
-        round(feature_length / diameter, 3)
-        if feature_length is not None and diameter > 0
-        else None
-    )
+    if not math.isfinite(radius) or not math.isfinite(diameter) or radius <= 1e-6 or diameter <= 1e-6:
+        interp = {
+            "feature_family": "degenerate_cylinder",
+            "feature_type": "invalid_or_zero_radius_surface",
+            "bottom_type": "unknown",
+            "primary_operation": "manual_review_required",
+            "secondary_operations": [],
+            "candidate_operations": [],
+            "drilling_assessment": "unsupported",
+            "boring_assessment": "unsupported",
+            "milling_vs_turning": "uncertain",
+            "base_confidence": 0.15,
+            "uncertainties": [
+                "Cylindrical face has invalid or near-zero radius; marked unsupported for automated operation inference."
+            ],
+        }
+        ld_ratio = None
+    else:
+        ld_ratio = (
+            round(feature_length / diameter, 3)
+            if feature_length is not None and diameter > 0
+            else None
+        )
 
-    adjacency_evidence = _analyze_adjacency_evidence(candidate)
-    is_internal = "REVERSED" in candidate.get("orientation", "").upper()
-    has_hole_context = (
-        classification in {"through_hole_candidate", "blind_hole_candidate"}
-        or (
-            is_internal
-            and (
-                bool(adjacency_evidence["cone_faces"])
-                or adjacency_evidence["has_cylindrical_neighbor"]
-                or bool(candidate.get("stepped_bore_role"))
+        adjacency_evidence = _analyze_adjacency_evidence(candidate)
+        is_internal = "REVERSED" in candidate.get("orientation", "").upper()
+        has_hole_context = (
+            classification in {"through_hole_candidate", "blind_hole_candidate"}
+            or (
+                is_internal
+                and (
+                    bool(adjacency_evidence["cone_faces"])
+                    or adjacency_evidence["has_cylindrical_neighbor"]
+                    or bool(candidate.get("stepped_bore_role"))
+                )
             )
         )
-    )
 
-    if has_hole_context:
-        interp = _interpret_hole(
-            classification=classification,
-            diameter=diameter,
-            ld_ratio=ld_ratio,
-            circularity=circularity,
-            adjacency_evidence=adjacency_evidence,
-            config=cfg,
-            stepped_bore_role=candidate.get("stepped_bore_role"),
-        )
-    elif classification == "boss_candidate":
-        interp = _interpret_boss(
-            candidate=candidate,
-            circularity=circularity,
-            part_context=part_context,
-            config=cfg,
-        )
-    else:
-        interp = _interpret_partial_or_ambiguous(
-            classification=classification,
-            circularity=circularity,
-            adjacency=candidate.get("adjacency") or {},
-        )
+        if has_hole_context:
+            interp = _interpret_hole(
+                classification=classification,
+                diameter=diameter,
+                ld_ratio=ld_ratio,
+                circularity=circularity,
+                adjacency_evidence=adjacency_evidence,
+                config=cfg,
+                stepped_bore_role=candidate.get("stepped_bore_role"),
+            )
+        elif classification == "boss_candidate":
+            interp = _interpret_boss(
+                candidate=candidate,
+                circularity=circularity,
+                part_context=part_context,
+                config=cfg,
+            )
+        else:
+            interp = _interpret_partial_or_ambiguous(
+                classification=classification,
+                circularity=circularity,
+                adjacency=candidate.get("adjacency") or {},
+            )
 
     confidence = _compute_confidence(
         base_score=interp["base_confidence"],
@@ -933,6 +957,16 @@ def interpret_cylindrical_feature(
         config=cfg,
         is_intersecting_hole=interp.get("is_intersecting_hole", False),
     )
+
+    if interp["primary_operation"] == "manual_review_required":
+        classification_status = "unsupported"
+    elif confidence["level"] == "low" or (
+        interp["drilling_assessment"] == "uncertain"
+        and interp["boring_assessment"] == "uncertain"
+    ):
+        classification_status = "uncertain"
+    else:
+        classification_status = "inferred"
 
     missing_inputs = [
         "workpiece_material",
@@ -945,10 +979,15 @@ def interpret_cylindrical_feature(
     manufacturing_interp = {
         "feature_family": interp["feature_family"],
         "feature_type": interp["feature_type"],
+        "classification_status": classification_status,
         "milling_vs_turning": interp["milling_vs_turning"],
         "drilling_assessment": interp["drilling_assessment"],
         "boring_assessment": interp["boring_assessment"],
     }
+    if candidate.get("coaxial_seam_group_id"):
+        manufacturing_interp["coaxial_seam_group_id"] = candidate[
+            "coaxial_seam_group_id"
+        ]
     if interp.get("paired_with_feature"):
         manufacturing_interp["paired_with_feature"] = interp[
             "paired_with_feature"
@@ -1022,14 +1061,19 @@ def _are_axes_collinear(origin_a, dir_a, origin_b, dir_b, tol=0.02):
     return perp_dist <= 0.1
 
 
-def _build_part_context(shape, enriched_candidates, cfg):
+def _build_part_context(shape, enriched_candidates, cfg, shape_index=None):
     """Summarize part-level cylindrical axis and topology context."""
 
-    faces = shape.Faces()
-    surface_types = [face.geomType() for face in faces]
-    planar_count = surface_types.count("PLANE")
-    cylindrical_count = surface_types.count("CYLINDER")
-    other_count = len(faces) - planar_count - cylindrical_count
+    if shape_index is not None:
+        planar_count = shape_index.surface_counts["PLANE"]
+        cylindrical_count = shape_index.surface_counts["CYLINDER"]
+        other_count = shape_index.surface_counts["OTHER"]
+    else:
+        faces = shape.Faces()
+        surface_types = [face.geomType() for face in faces]
+        planar_count = surface_types.count("PLANE")
+        cylindrical_count = surface_types.count("CYLINDER")
+        other_count = len(faces) - planar_count - cylindrical_count
 
     axis_entries = []
     axis_labels = []
@@ -1148,46 +1192,54 @@ def _annotate_stepped_bores(enriched_candidates, cfg):
     (counterbores / stepped bores) and annotate the larger-diameter step.
     """
 
-    for idx_a, cand_a in enumerate(enriched_candidates):
-        if "REVERSED" not in cand_a.get("orientation", "").upper():
+    eligible = []
+    for idx, cand in enumerate(enriched_candidates):
+        if "REVERSED" not in cand.get("orientation", "").upper():
             continue
-        if not _analyze_circularity(cand_a, cfg)["is_full_cylinder"]:
+        if not _analyze_circularity(cand, cfg)["is_full_cylinder"]:
             continue
-
-        origin_a, dir_a = _extract_axis_info(cand_a)
-        if origin_a is None or dir_a is None:
+        origin, direction = _extract_axis_info(cand)
+        if origin is None or direction is None:
             continue
-        boundaries_a = cand_a.get("boundaries") or []
-        proj_a = [
-            _project_point_dict(b["center"], origin_a, dir_a)
-            for b in boundaries_a
-        ]
-        min_a, max_a = min(proj_a), max(proj_a)
+        boundaries = cand.get("boundaries") or []
+        proj = [_project_point_dict(b["center"], origin, direction) for b in boundaries]
+        if not proj:
+            continue
+        eligible.append(
+            {
+                "idx": idx,
+                "cand": cand,
+                "radius": float(cand["radius"]),
+                "origin": origin,
+                "direction": direction,
+                "min_proj": min(proj),
+                "max_proj": max(proj),
+            }
+        )
 
-        for idx_b, cand_b in enumerate(enriched_candidates):
-            if idx_a == idx_b:
-                continue
-            if "REVERSED" not in cand_b.get("orientation", "").upper():
-                continue
-            if not _analyze_circularity(cand_b, cfg)["is_full_cylinder"]:
-                continue
+    for entry_a in eligible:
+        cand_a = entry_a["cand"]
+        origin_a, dir_a = entry_a["origin"], entry_a["direction"]
+        r_a = entry_a["radius"]
+        min_a, max_a = entry_a["min_proj"], entry_a["max_proj"]
 
-            r_a = float(cand_a["radius"])
-            r_b = float(cand_b["radius"])
+        for entry_b in eligible:
+            if entry_a["idx"] == entry_b["idx"]:
+                continue
+            r_b = entry_b["radius"]
             if r_a <= r_b + 0.05:
                 continue
 
-            origin_b, dir_b = _extract_axis_info(cand_b)
             if not _are_axes_collinear(
                 origin_a,
                 dir_a,
-                origin_b,
-                dir_b,
+                entry_b["origin"],
+                entry_b["direction"],
                 tol=cfg["axis_alignment_tolerance"],
             ):
                 continue
 
-            boundaries_b = cand_b.get("boundaries") or []
+            boundaries_b = entry_b["cand"].get("boundaries") or []
             proj_b = [
                 _project_point_dict(b["center"], origin_a, dir_a)
                 for b in boundaries_b
@@ -1201,13 +1253,79 @@ def _annotate_stepped_bores(enriched_candidates, cfg):
                 continue
 
             annular_area = math.pi * (r_a * r_a - r_b * r_b)
-            if _has_matching_annular_shoulder(cand_a, cand_b, annular_area):
+            if _has_matching_annular_shoulder(cand_a, entry_b["cand"], annular_area):
                 cand_a["stepped_bore_role"] = {
                     "role": "counterbore",
-                    "paired_feature_id": f"cyl_{idx_b + 1}",
+                    "paired_feature_id": f"cyl_{entry_b['idx'] + 1}",
                     "pilot_diameter_mm": round(r_b * 2.0, 3),
                 }
                 break
+
+
+def _annotate_coaxial_seams(enriched_candidates, cfg):
+    """
+    Detect seam-split cylindrical surface patches sharing the same collinear axis,
+    radius, and axial span so seam duplication is surfaced without hiding surfaces.
+    """
+
+    partial_entries = []
+    for idx, cand in enumerate(enriched_candidates):
+        circ = _analyze_circularity(cand, cfg)
+        if circ["is_full_cylinder"]:
+            continue
+        origin, direction = _extract_axis_info(cand)
+        boundaries = cand.get("boundaries") or []
+        if origin is None or direction is None or not boundaries:
+            continue
+        proj = [_project_point_dict(b["center"], origin, direction) for b in boundaries]
+        partial_entries.append(
+            {
+                "idx": idx,
+                "cand": cand,
+                "radius": float(cand["radius"]),
+                "orientation": cand.get("orientation", ""),
+                "origin": origin,
+                "direction": direction,
+                "min_proj": min(proj),
+                "max_proj": max(proj),
+            }
+        )
+
+    group_counter = 0
+    for i, entry_a in enumerate(partial_entries):
+        if "coaxial_seam_group_id" in entry_a["cand"]:
+            continue
+        matches = [entry_a]
+        for entry_b in partial_entries[i + 1 :]:
+            if entry_b["orientation"] != entry_a["orientation"]:
+                continue
+            if abs(entry_a["radius"] - entry_b["radius"]) > 0.02:
+                continue
+            if not _are_axes_collinear(
+                entry_a["origin"],
+                entry_a["direction"],
+                entry_b["origin"],
+                entry_b["direction"],
+                tol=cfg["axis_alignment_tolerance"],
+            ):
+                continue
+            pb = [
+                _project_point_dict(b["center"], entry_a["origin"], entry_a["direction"])
+                for b in entry_b["cand"].get("boundaries") or []
+            ]
+            if (
+                abs(entry_a["min_proj"] - min(pb)) <= 0.05
+                and abs(entry_a["max_proj"] - max(pb)) <= 0.05
+            ):
+                matches.append(entry_b)
+
+        if len(matches) > 1:
+            group_counter += 1
+            gid = f"seam_group_{group_counter}"
+            for item in matches:
+                item["cand"]["coaxial_seam_group_id"] = gid
+
+    return group_counter
 
 
 def interpret_part_features(shape, config=None):
@@ -1219,15 +1337,30 @@ def interpret_part_features(shape, config=None):
         raise ValueError("A valid CadQuery shape is required.")
 
     cfg = validate_interpretation_config(config)
+    start_time = time.perf_counter()
 
-    cylindrical_faces = [
-        face for face in shape.Faces() if face.geomType() == "CYLINDER"
-    ]
+    shape_index = ShapeFeatureIndex(shape)
+    face_count = len(shape_index.faces)
+    if face_count > MAX_CNC_FACES:
+        raise ValueError(
+            f"CAD model has {face_count} B-Rep faces, exceeding the CNC analysis limit of {MAX_CNC_FACES}."
+        )
+
+    cylindrical_faces = shape_index.cylindrical_faces
+    if len(cylindrical_faces) > MAX_CNC_CYLINDRICAL_FACES:
+        raise ValueError(
+            f"CAD model has {len(cylindrical_faces)} cylindrical faces, exceeding the CNC analysis limit of {MAX_CNC_CYLINDRICAL_FACES}."
+        )
 
     enriched_candidates = []
     for face in cylindrical_faces:
-        candidate = analyze_cylindrical_candidate(shape, face)
-        _enrich_cone_neighbors(shape, face, candidate)
+        if (time.perf_counter() - start_time) > MAX_FEATURE_RECOGNITION_SEC:
+            raise TimeoutError(
+                f"CNC feature analysis exceeded the {int(MAX_FEATURE_RECOGNITION_SEC)}s processing budget on a high-complexity CAD model."
+            )
+        candidate = analyze_cylindrical_candidate(
+            shape, face, shape_index=shape_index
+        )
         origin, direction = get_cylinder_axis(face)
         u_min, u_max, v_min, v_max = face.uvBounds()
         candidate["uv_bounds"] = {
@@ -1253,7 +1386,10 @@ def interpret_part_features(shape, config=None):
         enriched_candidates.append(candidate)
 
     _annotate_stepped_bores(enriched_candidates, cfg)
-    part_context = _build_part_context(shape, enriched_candidates, cfg)
+    seam_group_count = _annotate_coaxial_seams(enriched_candidates, cfg)
+    part_context = _build_part_context(
+        shape, enriched_candidates, cfg, shape_index=shape_index
+    )
 
     interpreted_features = [
         interpret_cylindrical_feature(
@@ -1270,12 +1406,21 @@ def interpret_part_features(shape, config=None):
         op = feat["operations"]["primary_operation"]
         primary_op_counts[op] = primary_op_counts.get(op, 0) + 1
 
+    coaxial_split_face_count = sum(
+        1 for cand in enriched_candidates if cand.get("coaxial_seam_group_id")
+    )
+
     part_uncertainties = []
     if part_context["other_face_count"] > 0:
         part_uncertainties.append(
             f"Part contains {part_context['other_face_count']} non-planar, "
             "non-cylindrical face(s) (e.g., fillets, chamfers, cones, or "
             "freeform surfaces) not yet interpreted."
+        )
+    if coaxial_split_face_count > 0:
+        part_uncertainties.append(
+            f"Detected {coaxial_split_face_count} coaxial seam-split cylindrical surface(s) across "
+            f"{seam_group_count} group(s); individual CAD patches may represent parts of the same cylinder."
         )
     if part_context["multi_setup_required"]:
         part_uncertainties.append(
@@ -1307,11 +1452,28 @@ def interpret_part_features(shape, config=None):
         "part_summary": {
             **part_context,
             "cylindrical_feature_count": len(interpreted_features),
+            "coaxial_split_face_count": coaxial_split_face_count,
+            "coaxial_seam_group_count": seam_group_count,
             "average_confidence_score": avg_confidence,
         },
         "interpreted_features": interpreted_features,
         "operation_summary": {
             "primary_operation_counts": primary_op_counts,
+            "inferred_operation_count": sum(
+                1
+                for f in interpreted_features
+                if f["manufacturing_interpretation"]["classification_status"] == "inferred"
+            ),
+            "uncertain_feature_count": sum(
+                1
+                for f in interpreted_features
+                if f["manufacturing_interpretation"]["classification_status"] == "uncertain"
+            ),
+            "unsupported_feature_count": sum(
+                1
+                for f in interpreted_features
+                if f["manufacturing_interpretation"]["classification_status"] == "unsupported"
+            ),
             "drilling_candidate_count": sum(
                 1
                 for f in interpreted_features

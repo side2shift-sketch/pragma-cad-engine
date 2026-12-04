@@ -30,6 +30,47 @@ def _is_finite_number(value: Any) -> bool:
     )
 
 
+def check_bounding_envelope(
+    dimensions_mm: dict[str, float] | None,
+    envelope_mm: dict[str, float] | None,
+    *,
+    z_locked: bool = False,
+    envelope_field: str = "envelope_mm",
+) -> dict[str, Any]:
+    """
+    Check whether part dimensions fit inside a configured machine or printer envelope.
+
+    When `z_locked=True` (FFF 3D printing build bed), XY may rotate on the build plate
+    while Z height is checked against `envelope_mm['z']`. When `False` (CNC or generic),
+    part axes are sorted so any 90-degree orientation fits if within sorted bounds.
+    """
+
+    if envelope_mm is None:
+        return {"status": "not_configured", "fits": None}
+    if not dimensions_mm:
+        return {"status": "dimensions_missing", "fits": None}
+
+    if z_locked:
+        part_xy = sorted([float(dimensions_mm["x"]), float(dimensions_mm["y"])])
+        bed_xy = sorted([float(envelope_mm["x"]), float(envelope_mm["y"])])
+        fits = (
+            part_xy[0] <= bed_xy[0] + 1e-6
+            and part_xy[1] <= bed_xy[1] + 1e-6
+            and float(dimensions_mm["z"]) <= float(envelope_mm["z"]) + 1e-6
+        )
+    else:
+        part_sorted = sorted(float(dimensions_mm[a]) for a in ("x", "y", "z"))
+        env_sorted = sorted(float(envelope_mm[a]) for a in ("x", "y", "z"))
+        fits = all(p <= e + 1e-6 for p, e in zip(part_sorted, env_sorted))
+
+    return {
+        "status": "checked",
+        "fits": fits,
+        "part_dimensions_mm": dimensions_mm,
+        envelope_field: envelope_mm,
+    }
+
+
 def filter_relevant_cnc_warnings(raw_warnings: list[str]) -> list[str]:
     """
     Separate part/feature-specific alerts from generic estimation disclaimers
@@ -156,6 +197,43 @@ def validate_workflow_estimate(result: dict[str, Any]) -> dict[str, Any]:
             checks_passed.append("material_consumption_consistent")
 
     elif workflow == "cnc_machining":
+        assembly_mode = result.get("assembly_mode")
+        if assembly_mode in {"confirmed_per_part", "uncertain_manual_review"}:
+            asm_res = result.get("assembly_analysis") or quotation.get("assembly_analysis") or {}
+            val_status = asm_res.get("assembly_validation_status")
+            if not asm_res:
+                issues.append("Confirmed assembly analysis payload is missing.")
+            elif val_status == "pending_user_classification":
+                if asm_res.get("totals") is not None:
+                    issues.append("Unclassified assembly must not emit calculated totals.")
+                else:
+                    checks_passed.append("assembly_manual_classification_honest")
+            elif val_status == "failed_no_valid_parts":
+                if asm_res.get("totals") is not None:
+                    issues.append("Failed assembly with 0 valid parts must not emit totals.")
+                else:
+                    checks_passed.append("assembly_no_valid_parts_reported")
+            else:
+                totals = asm_res.get("totals") or {}
+                parts = asm_res.get("parts") or []
+                succ_parts = [p for p in parts if p.get("estimation_status") == "completed"]
+                expected_sell = round(
+                    sum(float((p.get("batch_summary") or {}).get("total_selling_price", 0.0)) for p in succ_parts),
+                    2,
+                )
+                actual_sell = totals.get("total_selling_price")
+                if not _is_finite_number(actual_sell) or abs(float(actual_sell) - expected_sell) > 0.1 * max(1, len(succ_parts)):
+                    issues.append("Assembly total selling price is inconsistent with successful component totals.")
+                else:
+                    checks_passed.append("assembly_totals_consistent")
+            return {
+                "valid": len(issues) == 0,
+                "status": "passed" if len(issues) == 0 else "attention_required",
+                "issue_count": len(issues),
+                "issues": issues,
+                "checks_passed": checks_passed,
+            }
+
         cb = cost_est.get("cost_breakdown") or {}
         batch_sum = cost_est.get("batch_summary") or {}
         unit_price = cb.get("selling_price")
@@ -177,6 +255,12 @@ def validate_workflow_estimate(result: dict[str, Any]) -> dict[str, Any]:
             "profit",
             "selling_price",
         )
+        if "additional_process_cost_per_part" in cb:
+            add_cost = cb.get("additional_process_cost_per_part")
+            if not _is_finite_number(add_cost) or float(add_cost) < 0:
+                issues.append(
+                    "Cost breakdown has an invalid additional process cost per part."
+                )
         _check_cost_consistency(
             cb=cb,
             required_keys=required_cb_keys,
@@ -190,11 +274,14 @@ def validate_workflow_estimate(result: dict[str, Any]) -> dict[str, Any]:
         tb = (result.get("machining_time") or {}).get("time_breakdown") or {}
         cycle_sec = tb.get("cycle_time_per_part_sec")
         setup_sec = tb.get("setup_time_sec")
+        add_sec = tb.get("additional_process_time_sec", 0.0)
         total_q_sec = quotation.get("total_manufacturing_time_sec")
         if not _is_finite_number(cycle_sec) or cycle_sec < 0:
             issues.append("Estimated CNC cycle time per part is missing or negative.")
         elif not _is_finite_number(setup_sec) or setup_sec < 0:
             issues.append("Estimated CNC setup time is missing or negative.")
+        elif not _is_finite_number(add_sec) or add_sec < 0:
+            issues.append("Additional CNC process time per part is invalid.")
         elif (
             isinstance(qty, int)
             and qty >= 1
@@ -205,6 +292,16 @@ def validate_workflow_estimate(result: dict[str, Any]) -> dict[str, Any]:
         else:
             checks_passed.append("manufacturing_time_consistent")
 
+        asm = geometry.get("assembly_analysis") or {}
+        if asm.get("is_assembly") and geometry.get("solid_count"):
+            solids_list = asm.get("solids") or []
+            if not isinstance(solids_list, list) or (
+                not asm.get("per_solid_truncated") and len(solids_list) != geometry["solid_count"]
+            ):
+                issues.append("Multi-solid assembly summary does not match reported solid count.")
+            else:
+                checks_passed.append("assembly_summary_consistent")
+
         mat = cost_est.get("material") or {}
         stock_mass = mat.get("stock_mass_g")
         if not mat.get("key"):
@@ -213,6 +310,50 @@ def validate_workflow_estimate(result: dict[str, Any]) -> dict[str, Any]:
             issues.append("Calculated raw stock mass is missing or non-positive.")
         else:
             checks_passed.append("material_consumption_consistent")
+
+        stock_analysis = result.get("stock_analysis") or cost_est.get("stock_analysis")
+        if isinstance(stock_analysis, dict) and stock_analysis:
+            sv = stock_analysis.get("stock_volume_cm3")
+            sw = stock_analysis.get("stock_weight_kg")
+            sc = stock_analysis.get("stock_material_cost")
+            util = stock_analysis.get("material_utilization_percent")
+            waste = stock_analysis.get("theoretical_waste_percent")
+            if not _is_finite_number(sv) or sv <= 0 or not _is_finite_number(sw) or sw < 0 or not _is_finite_number(sc) or sc < 0:
+                issues.append("Raw stock analysis volume, weight, or cost contains invalid values.")
+            elif util is not None and waste is not None and abs((float(util) + float(waste)) - 100.0) > 0.15:
+                issues.append("Material utilization and theoretical waste percentages do not sum cleanly to 100%.")
+            else:
+                checks_passed.append("stock_analysis_consistent")
+
+        machining_params = result.get("machining_parameters") or quotation.get("machining_parameters")
+        if isinstance(machining_params, dict) and machining_params:
+            ops = machining_params.get("operations") or []
+            bad_param = False
+            for op in ops:
+                for pkey in ("cutting_speed", "spindle_speed", "feed_rate", "material_removal_rate"):
+                    entry = op.get(pkey)
+                    if isinstance(entry, dict) and entry.get("value") is not None:
+                        v = entry["value"]
+                        if not _is_finite_number(v) or float(v) <= 0:
+                            bad_param = True
+            if bad_param:
+                issues.append("Machining parameter recommendation contains non-positive or non-finite values.")
+            else:
+                checks_passed.append("machining_parameters_consistent")
+
+        machine_analysis = result.get("machine_analysis") or quotation.get("machine_analysis")
+        if isinstance(machine_analysis, dict) and machine_analysis:
+            valid_machine_statuses = {
+                "passed",
+                "constraint_exceeded",
+                "incomplete_data",
+                "not_evaluated",
+                "manual_review_required",
+            }
+            if machine_analysis.get("validation_status") not in valid_machine_statuses:
+                issues.append("Machine capability analysis reported an unrecognized validation_status.")
+            else:
+                checks_passed.append("machine_analysis_consistent")
 
     return {
         "valid": len(issues) == 0,

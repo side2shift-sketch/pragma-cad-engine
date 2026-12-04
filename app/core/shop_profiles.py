@@ -17,6 +17,12 @@ SHOP_PROFILES: dict[str, dict[str, Any]] = {
             "Balanced 3-axis VMC CNC workshop and desktop FFF 3D printer "
             "using Pragma baseline shop rates."
         ),
+        "machine_spec": {
+            "machine_type": "3-Axis VMC Mill (Baseline Assumption)",
+            "axes": 3,
+            "controller": "Generic ISO / Fanuc-style (Assumed)",
+            "source": "pragma_default_profile",
+        },
         "printer_build_volume_mm": {"x": 250.0, "y": 210.0, "z": 210.0},
         "cnc_max_envelope_mm": {"x": 500.0, "y": 400.0, "z": 350.0},
         "time_settings": DEFAULT_MACHINING_TIME_SETTINGS.copy(),
@@ -28,6 +34,12 @@ SHOP_PROFILES: dict[str, dict[str, Any]] = {
             "Quick-turnaround prototyping lab with desktop FFF printer and "
             "compact benchtop CNC mill (lower setup time, gentler MRR)."
         ),
+        "machine_spec": {
+            "machine_type": "Benchtop 3-Axis CNC Mill (Baseline Assumption)",
+            "axes": 3,
+            "controller": "Generic Stepper / GRBL-class (Assumed)",
+            "source": "pragma_default_profile",
+        },
         "printer_build_volume_mm": {"x": 250.0, "y": 210.0, "z": 210.0},
         "cnc_max_envelope_mm": {"x": 250.0, "y": 200.0, "z": 150.0},
         "time_settings": {
@@ -51,6 +63,12 @@ SHOP_PROFILES: dict[str, dict[str, Any]] = {
             "Higher-power production VMC shop with larger machine envelope, "
             "faster cutting MRR, higher setup investment, and lower unit labor."
         ),
+        "machine_spec": {
+            "machine_type": "High-Speed Production VMC (Baseline Assumption)",
+            "axes": 3,
+            "controller": "Industrial CNC Controller (Assumed)",
+            "source": "pragma_default_profile",
+        },
         "printer_build_volume_mm": {"x": 300.0, "y": 300.0, "z": 300.0},
         "cnc_max_envelope_mm": {"x": 800.0, "y": 500.0, "z": 500.0},
         "time_settings": {
@@ -97,6 +115,7 @@ def get_shop_profile(profile_name: str = "standard_workshop") -> dict[str, Any]:
         "key": key,
         "label": raw["label"],
         "description": raw["description"],
+        "machine_spec": dict(raw["machine_spec"]),
         "printer_build_volume_mm": dict(raw["printer_build_volume_mm"]),
         "cnc_max_envelope_mm": dict(raw["cnc_max_envelope_mm"]),
         "time_settings": validate_machining_time_settings(raw["time_settings"]),

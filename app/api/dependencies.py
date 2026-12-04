@@ -1,9 +1,12 @@
+import asyncio
 from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+
+SYNC_ANALYSIS_TIMEOUT_SEC = 120.0
 
 from app.core.database import PlatformStorage
 from app.manufacturing.orchestration.service import UnifiedAnalysisOrchestrator
@@ -62,12 +65,15 @@ async def handle_analysis_submission(
 
     try:
         if mode == "sync":
-            job = await run_in_threadpool(
-                submit_fn,
-                filename=file.filename,
-                file_bytes=file_bytes,
-                mode="sync",
-                **kwargs,
+            job = await asyncio.wait_for(
+                run_in_threadpool(
+                    submit_fn,
+                    filename=file.filename,
+                    file_bytes=file_bytes,
+                    mode="sync",
+                    **kwargs,
+                ),
+                timeout=SYNC_ANALYSIS_TIMEOUT_SEC,
             )
             if job["status"] == "failed":
                 return JSONResponse(
@@ -87,6 +93,14 @@ async def handle_analysis_submission(
         )
         return JSONResponse(status_code=202, content=job)
 
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"CAD analysis exceeded the {int(SYNC_ANALYSIS_TIMEOUT_SEC)}s synchronous processing limit. "
+                "Try Background Job mode or inspect the model for excessive assembly complexity."
+            ),
+        )
     except PayloadTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc))
     except LookupError as exc:

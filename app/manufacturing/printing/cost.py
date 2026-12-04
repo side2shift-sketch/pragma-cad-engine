@@ -184,6 +184,15 @@ def estimate_cost(manufacturing_data, settings=None):
     )
 
     selling_price = cost_with_overhead + profit
+    gross_margin_pct = (
+        round((profit / selling_price) * 100.0, 2)
+        if selling_price > 0
+        else 0.0
+    )
+    parameter_provenance = {
+        key: ("configured" if (settings and key in settings and settings[key] is not None) else "default")
+        for key in config
+    }
 
     return {
         "currency": "INR",
@@ -202,6 +211,18 @@ def estimate_cost(manufacturing_data, settings=None):
             "production_cost": round(cost_with_overhead, 2),
             "profit": round(profit, 2),
             "selling_price": round(selling_price, 2),
+        },
+        "pricing_model": {
+            "currency": "INR",
+            "markup_basis": "cost_plus_markup",
+            "configured_profit_markup_percent": round(float(config["profit_margin_percent"]), 2),
+            "effective_gross_margin_percent": gross_margin_pct,
+            "overhead_basis": "percent_of_base_cost",
+            "configured_overhead_percent": round(float(config["overhead_percent"]), 2),
+            "machine_vs_machining_note": (
+                "Machine operating cost covers PrusaSlicer estimated print time at machine_rate_per_hour."
+            ),
+            "parameter_provenance": parameter_provenance,
         },
         "settings_used": config,
     }

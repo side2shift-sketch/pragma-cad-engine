@@ -1,12 +1,16 @@
+import time
 from pathlib import Path
 
 import cadquery as cq
 import pytest
 from fastapi.testclient import TestClient
 
+import app.api.dependencies as deps_mod
+import app.manufacturing.cnc.operations as cnc_ops
 from app.api.dependencies import configure_platform_services
+from app.manufacturing.cnc.features import ShapeFeatureIndex, analyze_cylindrical_candidate
 from main import app
-from tests.conftest import TEST_STEP, TEST_STL
+from tests.conftest import TEST_CUBE_STEP, TEST_STEP, TEST_STL
 
 
 client = TestClient(app)
@@ -424,3 +428,122 @@ def test_cnc_endpoint_complex_manifold_plate_roundtrip(tmp_path):
         "profile_milling",
     }
     assert contract["cost_estimate"]["cost_breakdown"]["selling_price"] > 0
+
+
+def test_cnc_indexed_feature_extraction_matches_unindexed_and_handles_dense_assembly(tmp_path):
+    # Verify indexed adjacency matches direct unindexed candidate extraction
+    sample_part = (
+        cq.Workplane("XY")
+        .box(70, 50, 12)
+        .faces(">Z")
+        .workplane()
+        .pushPoints([(-18, 0), (18, 0)])
+        .hole(8)
+        .val()
+    )
+    index = ShapeFeatureIndex(sample_part)
+    for cyl_face in index.cylindrical_faces:
+        direct = analyze_cylindrical_candidate(sample_part, cyl_face)
+        indexed = analyze_cylindrical_candidate(
+            sample_part, cyl_face, shape_index=index
+        )
+        assert indexed["classification"] == direct["classification"]
+        assert indexed["adjacency"]["planar_face_count"] == direct["adjacency"]["planar_face_count"]
+        assert indexed["adjacency"]["circular_connections"] == direct["adjacency"]["circular_connections"]
+        assert indexed["axial_evidence"] == pytest.approx(direct["axial_evidence"])
+
+    # Dense multi-solid & multi-hole STEP assembly (60 cylindrical holes across 6 solids)
+    assy = cq.Assembly()
+    for s_idx in range(6):
+        plate = (
+            cq.Workplane("XY")
+            .box(60, 40, 10)
+            .faces(">Z")
+            .workplane()
+            .pushPoints([(-20 + i * 10, -10) for i in range(5)] + [(-20 + i * 10, 10) for i in range(5)])
+            .hole(4)
+            .translate((s_idx * 70, 0, 0))
+        )
+        assy.add(plate)
+    dense_step = tmp_path / "dense_multi_solid.step"
+    cq.exporters.export(assy.toCompound(), str(dense_step))
+
+    t0 = time.perf_counter()
+    res = client.post(
+        "/api/v1/cnc/analyses?material=aluminum_6061&quantity=2&mode=sync",
+        files={"file": ("dense_multi_solid.step", dense_step.read_bytes(), "application/octet-stream")},
+    )
+    elapsed = time.perf_counter() - t0
+    assert res.status_code == 200
+    assert elapsed < 15.0
+    result = res.json()["result"]
+    assert result["geometry"]["solid_count"] == 6
+    assert result["feature_interpretation"]["part_summary"]["cylindrical_feature_count"] == 60
+    assert result["validation"]["valid"] is True
+
+
+def test_cnc_workflow_additional_step_fixture_cube():
+    assert TEST_CUBE_STEP.exists()
+    res = client.post(
+        "/api/v1/cnc/analyses?material=aluminum_6061&quantity=2&mode=sync",
+        files={"file": (TEST_CUBE_STEP.name, TEST_CUBE_STEP.read_bytes(), "application/octet-stream")},
+    )
+    assert res.status_code == 200
+    data = res.json()["result"]
+    assert data["geometry"]["valid"] is True
+    assert data["cost_estimate"]["cost_breakdown"]["selling_price"] > 0
+    assert data["validation"]["valid"] is True
+
+
+def test_cnc_power_sensor_real_assembly_completes_if_present():
+    power_sensor = Path(
+        r"c:\Users\side2\Downloads\balance-systems-power-sensor-unit-industrial-control-module-cad-step-1.snapshot.1\Power_sensor.stp"
+    )
+    try:
+        if not power_sensor.exists():
+            pytest.skip("Power_sensor.stp not present on machine")
+        step_bytes = power_sensor.read_bytes()
+    except OSError:
+        pytest.skip("Power_sensor.stp outside current sandbox permissions")
+
+    t0 = time.perf_counter()
+    res = client.post(
+        "/api/v1/cnc/analyses?material=aluminum_6061&quantity=1&mode=sync",
+        files={"file": (power_sensor.name, step_bytes, "application/octet-stream")},
+    )
+    elapsed = time.perf_counter() - t0
+    assert res.status_code == 200
+    assert elapsed < 30.0
+    job = res.json()
+    assert job["status"] == "completed"
+    result = job["result"]
+    assert result["geometry"]["solid_count"] == 33
+    assert result["geometry"]["topology"]["face_count"] == 2148
+    assert result["feature_interpretation"]["part_summary"]["cylindrical_feature_count"] == 403
+    assert result["cost_estimate"]["cost_breakdown"]["selling_price"] > 0
+    assert result["validation"]["valid"] is True
+
+
+def test_cnc_complexity_limit_and_sync_timeout_return_clean_errors(monkeypatch):
+    monkeypatch.setattr(cnc_ops, "MAX_CNC_CYLINDRICAL_FACES", 0)
+    res_limit = client.post(
+        "/api/v1/cnc/analyses?material=aluminum_6061&quantity=1&mode=sync",
+        files={"file": (TEST_STEP.name, TEST_STEP.read_bytes(), "application/octet-stream")},
+    )
+    assert res_limit.status_code == 400
+    assert "exceeding the CNC analysis limit" in res_limit.json()["detail"]
+
+    monkeypatch.setattr(cnc_ops, "MAX_CNC_CYLINDRICAL_FACES", 5000)
+
+    def _slow_submit(**kwargs):
+        time.sleep(0.25)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(app.state.platform_orchestrator, "submit_cnc_analysis", _slow_submit)
+    monkeypatch.setattr(deps_mod, "SYNC_ANALYSIS_TIMEOUT_SEC", 0.05)
+    res_timeout = client.post(
+        "/api/v1/cnc/analyses?material=aluminum_6061&quantity=1&mode=sync",
+        files={"file": (TEST_STEP.name, TEST_STEP.read_bytes(), "application/octet-stream")},
+    )
+    assert res_timeout.status_code == 504
+    assert "processing limit" in res_timeout.json()["detail"].lower()

@@ -5,6 +5,8 @@ from typing import Any
 import numpy as np
 import trimesh
 
+from app.manufacturing.shared.validation import check_bounding_envelope
+
 
 def load_stl_mesh_from_bytes(file_bytes: bytes) -> trimesh.Trimesh:
     """Load and validate an STL mesh from raw bytes."""
@@ -215,25 +217,14 @@ def assess_printability(
     """
 
     reasons = list(quality_assessment.get("issues") or [])
-    envelope_check: dict[str, Any] = {"status": "not_configured", "fits": None}
-
-    if build_volume_mm is not None:
-        dims = geometry["dimensions_mm"]
-        part_xy = sorted([float(dims["x"]), float(dims["y"])])
-        bed_xy = sorted([float(build_volume_mm["x"]), float(build_volume_mm["y"])])
-        fits_bed = (
-            part_xy[0] <= bed_xy[0] + 1e-6
-            and part_xy[1] <= bed_xy[1] + 1e-6
-            and float(dims["z"]) <= float(build_volume_mm["z"]) + 1e-6
-        )
-        envelope_check = {
-            "status": "checked",
-            "fits": fits_bed,
-            "part_dimensions_mm": dims,
-            "build_volume_mm": build_volume_mm,
-        }
-        if not fits_bed:
-            reasons.append("Part dimensions exceed the configured printer build volume")
+    envelope_check = check_bounding_envelope(
+        geometry.get("dimensions_mm"),
+        build_volume_mm,
+        z_locked=True,
+        envelope_field="build_volume_mm",
+    )
+    if envelope_check["fits"] is False:
+        reasons.append("Part dimensions exceed the configured printer build volume")
 
     printable = (
         bool(topology["is_watertight"])

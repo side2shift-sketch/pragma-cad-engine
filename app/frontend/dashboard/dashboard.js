@@ -326,16 +326,72 @@ async function selectProject(projectId) {
   await loadProjects();
 }
 
+function setCalibrationField(id, overrideVal, effectiveVal) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.value = overrideVal !== undefined && overrideVal !== null ? String(overrideVal) : "";
+  el.placeholder = effectiveVal !== undefined && effectiveVal !== null ? `Effective: ${effectiveVal}` : "Default";
+}
+
+function readOptionalNonNegativeNumber(id, label) {
+  const el = document.getElementById(id);
+  if (!el) return null;
+  const raw = String(el.value ?? "").trim();
+  if (!raw) return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`${label} must be a non-negative number.`);
+  }
+  return num;
+}
+
 async function loadConfigView() {
   const cfg = await apiJson("/api/v1/config");
-  const prefs = cfg.effective_config.preferences;
+  const eff = cfg.effective_config || {};
+  const ovr = cfg.user_overrides || {};
+  const prefs = eff.preferences;
   document.getElementById("cfgPrintMaterial").value = prefs.default_printing_material;
   document.getElementById("cfgPrinterProfile").value = prefs.default_printer_profile;
   document.getElementById("cfgCncMaterial").value = prefs.default_material;
   document.getElementById("cfgShopProfile").value = prefs.default_shop_profile || "";
+  const cfgMach = document.getElementById("cfgCncMachine");
+  if (cfgMach) cfgMach.value = prefs.default_cnc_machine_id || "";
   document.getElementById("cfgQuantity").value = prefs.default_quantity;
+
+  const cncCostOvr = ovr.cnc_cost_overrides || {};
+  const cncCostEff = eff.cnc_cost_settings || {};
+  const cncTimeOvr = ovr.cnc_time_overrides || {};
+  const cncTimeEff = eff.cnc_time_settings || {};
+  const printCostOvr = ovr.printing_cost_overrides || {};
+  const printCostEff = eff.printing_cost_settings || {};
+
+  setCalibrationField("cfgCncMachineRate", cncCostOvr.machine_rate_per_hour, cncCostEff.machine_rate_per_hour);
+  setCalibrationField("cfgCncSetupRate", cncCostOvr.setup_rate_per_hour, cncCostEff.setup_rate_per_hour);
+  setCalibrationField("cfgCncLaborRate", cncCostOvr.labor_cost_per_part, cncCostEff.labor_cost_per_part);
+  setCalibrationField("cfgCncToolingRate", cncCostOvr.tooling_cost_per_tool, cncCostEff.tooling_cost_per_tool);
+  setCalibrationField("cfgCncOverheadPct", cncCostOvr.overhead_percent, cncCostEff.overhead_percent);
+  setCalibrationField("cfgCncMarkupPct", cncCostOvr.profit_margin_percent, cncCostEff.profit_margin_percent);
+  setCalibrationField("cfgCncAdditionalSec", cncTimeOvr.additional_process_time_per_part_sec, cncTimeEff.additional_process_time_per_part_sec);
+  setCalibrationField("cfgCncAdditionalCost", cncCostOvr.additional_process_cost_per_part, cncCostEff.additional_process_cost_per_part);
+  setCalibrationField("cfgPrintMachineRate", printCostOvr.machine_rate_per_hour, printCostEff.machine_rate_per_hour);
+  setCalibrationField("cfgPrintFilamentRate", printCostOvr.filament_price_per_gram, printCostEff.filament_price_per_gram);
+  setCalibrationField("cfgPrintOverheadPct", printCostOvr.overhead_percent, printCostEff.overhead_percent);
+  setCalibrationField("cfgPrintMarkupPct", printCostOvr.profit_margin_percent, printCostEff.profit_margin_percent);
+
+  const badge = document.getElementById("cfgProvenanceBadge");
+  if (badge) {
+    const customCount = Object.keys(cncCostOvr).length + Object.keys(cncTimeOvr).length + Object.keys(printCostOvr).length;
+    if (customCount > 0) {
+      badge.textContent = `${customCount} Custom Override(s)`;
+    } else if (prefs.default_shop_profile) {
+      badge.textContent = "Shop Profile Active";
+    } else {
+      badge.textContent = "Using Defaults";
+    }
+  }
+
   document.getElementById("configJsonView").textContent = JSON.stringify(
-    { user_overrides: cfg.user_overrides, effective_config: cfg.effective_config },
+    { user_overrides: ovr, effective_config: eff },
     null,
     2
   );
@@ -380,6 +436,16 @@ async function bootstrap() {
     Object.entries(engines.shop_profiles).map(([k, v]) => `<option value="${escapeHtml(k)}">${escapeHtml(v.label)}</option>`).join("");
   document.getElementById("cmpProfile").innerHTML = profOpts;
   document.getElementById("cfgShopProfile").innerHTML = profOpts;
+  const cfgMachSel = document.getElementById("cfgCncMachine");
+  if (cfgMachSel) {
+    const machMap = (cncCaps && cncCaps.machines) || (cfg.effective_config && cfg.effective_config.cnc_machine_profiles) || {};
+    cfgMachSel.innerHTML =
+      `<option value="">None (Not Evaluated)</option>` +
+      Object.entries(machMap)
+        .map(([mid, m]) => `<option value="${escapeHtml(mid)}">${escapeHtml(m.machine_name)} (${escapeHtml(m.configuration_status || "")})</option>`)
+        .join("");
+    cfgMachSel.value = prefs.default_cnc_machine_id || "";
+  }
 
   document.getElementById("cmpMaterial").value = prefs.default_material;
   document.getElementById("cmpQuantity").value = prefs.default_quantity;
@@ -427,17 +493,29 @@ document.getElementById("cmpForm").addEventListener("submit", async (e) => {
   const fd = new FormData();
   fd.append("file", state.cmpFile);
   const btn = document.getElementById("cmpSubmitBtn");
+  const jobCard = document.getElementById("cmpJobCard");
   btn.disabled = true;
   btn.textContent = "Comparing Processes...";
   try {
-    const job = await apiJson(`/api/v1/analyses?${params.toString()}`, { method: "POST", body: fd });
+    const job = await apiJson(`/api/v1/analyses?${params.toString()}`, {
+      method: "POST",
+      body: fd,
+      timeoutMs: 120000,
+    });
     if (state.cmpPollTimer) clearInterval(state.cmpPollTimer);
     showCompareJob(job);
     if (job.status === "queued" || job.status === "processing") {
-      state.cmpPollTimer = startJobPolling(job.job_id, showCompareJob, showCompareJob);
+      state.cmpPollTimer = startJobPolling(job.job_id, showCompareJob, showCompareJob, (pollErr) => {
+        jobCard.classList.add("hidden");
+        showFeedback(cmpFeedback, `Unable to check job status: ${pollErr.message}`);
+      });
     }
   } catch (err) {
-    if (err.payload && err.payload.job) showCompareJob(err.payload.job);
+    if (err.payload && err.payload.job) {
+      showCompareJob(err.payload.job);
+    } else {
+      jobCard.classList.add("hidden");
+    }
     showFeedback(cmpFeedback, err.message);
   } finally {
     btn.disabled = false;
@@ -507,6 +585,36 @@ document.getElementById("configForm").addEventListener("submit", async (e) => {
     return;
   }
   try {
+    const cncCostOverrides = {};
+    const cncMachineRate = readOptionalNonNegativeNumber("cfgCncMachineRate", "CNC Machine Rate");
+    const cncSetupRate = readOptionalNonNegativeNumber("cfgCncSetupRate", "CNC Setup Rate");
+    const cncLaborRate = readOptionalNonNegativeNumber("cfgCncLaborRate", "CNC Labor Rate");
+    const cncToolingRate = readOptionalNonNegativeNumber("cfgCncToolingRate", "CNC Tooling Cost");
+    const cncOverheadPct = readOptionalNonNegativeNumber("cfgCncOverheadPct", "CNC Overhead");
+    const cncMarkupPct = readOptionalNonNegativeNumber("cfgCncMarkupPct", "CNC Profit Markup");
+    const cncAddCost = readOptionalNonNegativeNumber("cfgCncAdditionalCost", "Additional Process Cost");
+    if (cncMachineRate !== null) cncCostOverrides.machine_rate_per_hour = cncMachineRate;
+    if (cncSetupRate !== null) cncCostOverrides.setup_rate_per_hour = cncSetupRate;
+    if (cncLaborRate !== null) cncCostOverrides.labor_cost_per_part = cncLaborRate;
+    if (cncToolingRate !== null) cncCostOverrides.tooling_cost_per_tool = cncToolingRate;
+    if (cncOverheadPct !== null) cncCostOverrides.overhead_percent = cncOverheadPct;
+    if (cncMarkupPct !== null) cncCostOverrides.profit_margin_percent = cncMarkupPct;
+    if (cncAddCost !== null) cncCostOverrides.additional_process_cost_per_part = cncAddCost;
+
+    const cncTimeOverrides = {};
+    const cncAddSec = readOptionalNonNegativeNumber("cfgCncAdditionalSec", "Additional Process Time");
+    if (cncAddSec !== null) cncTimeOverrides.additional_process_time_per_part_sec = cncAddSec;
+
+    const printingCostOverrides = {};
+    const printMachineRate = readOptionalNonNegativeNumber("cfgPrintMachineRate", "3D Printer Rate");
+    const printFilamentRate = readOptionalNonNegativeNumber("cfgPrintFilamentRate", "Filament Price");
+    const printOverheadPct = readOptionalNonNegativeNumber("cfgPrintOverheadPct", "3D Printing Overhead");
+    const printMarkupPct = readOptionalNonNegativeNumber("cfgPrintMarkupPct", "3D Printing Profit Markup");
+    if (printMachineRate !== null) printingCostOverrides.machine_rate_per_hour = printMachineRate;
+    if (printFilamentRate !== null) printingCostOverrides.filament_price_per_gram = printFilamentRate;
+    if (printOverheadPct !== null) printingCostOverrides.overhead_percent = printOverheadPct;
+    if (printMarkupPct !== null) printingCostOverrides.profit_margin_percent = printMarkupPct;
+
     await apiJson("/api/v1/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -515,7 +623,11 @@ document.getElementById("configForm").addEventListener("submit", async (e) => {
         default_printer_profile: document.getElementById("cfgPrinterProfile").value,
         default_material: document.getElementById("cfgCncMaterial").value,
         default_shop_profile: document.getElementById("cfgShopProfile").value || null,
+        default_cnc_machine_id: document.getElementById("cfgCncMachine") ? (document.getElementById("cfgCncMachine").value || null) : null,
         default_quantity: qty,
+        cnc_cost_overrides: cncCostOverrides,
+        cnc_time_overrides: cncTimeOverrides,
+        printing_cost_overrides: printingCostOverrides,
       }),
     });
     showFeedback(feedback, "Settings saved.", false);
